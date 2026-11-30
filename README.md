@@ -1,193 +1,200 @@
-# GTX-V1 — Miracle VM1
+# Miracle VM1 (GTX-V1)
 
-A Discord bot that deploys and controls VM-style VPS containers on a Docker host.
-It is built for a container-only environment: **no systemd, no systemctl, no SSH
-into the host** — everything happens through the Docker socket, and Docker's
-`restart: unless-stopped` policy keeps the bot alive.
+A Discord bot that sells and runs **real Linux servers** on a Docker host. Each
+VPS is a systemd container built from an official Ubuntu or Debian image, with
+its own SSH port, its own root password and a hard cap on the RAM and CPU you
+sold it.
 
-Bot name: **Miracle VM1** · Default prefix: `>` · Runtime: Python 3.12 + discord.py
+Runs on any Docker host, including **Alpine Linux** — no systemd, no
+`systemctl`, no local Docker CLI needed by the bot itself.
 
-## What it does
+---
 
-- Deploys one VPS per member from your image with random root/VNC passwords,
-  fresh free host ports and a dedicated data volume.
-- `>manage` opens a premium embed with **SSHX / SSH / TMATE / START / STOP /
-  RESTART** buttons. Panels survive bot restarts (persistent custom ids).
-- Right after every deployment it installs **sshx** and **tmate** inside the new
-  VPS in the background and DMs the owner a working browser-terminal link.
-- `>reinstall @user` wipes a VPS and hands the same member a brand new one.
-- Tracks auto-renew / expiry and warns the owner before a VPS expires.
+## Quick start
+
+```sh
+cp .env.example .env
+# set DISCORD_TOKEN, BOT_OWNER_ID, PUBLIC_HOST
+docker compose up -d --build
+```
+
+On Alpine the host prerequisites are:
+
+```sh
+apk add docker docker-cli-compose
+rc-update add docker default
+rc-service docker start
+```
+
+Docker Desktop users: Settings → Resources → enable the Docker socket mount,
+then `docker compose up -d --build` from this folder.
+
+Discord Developer Portal → your app → **Bot**:
+* enable **Message Content Intent** and **Server Members Intent**
+* invite it with `bot` + `applications.commands`
+
+---
+
+## `>create @user` — the deployment wizard
+
+Staff run `>create @user` and the bot posts a live wizard. Nothing is deployed
+until **Deploy** is pressed.
+
+1. **Node** — where it runs (skipped when you only configured one node).
+2. **Software** — the operating system:
+
+   | Choice | Base image |
+   | --- | --- |
+   | Ubuntu 22.04 | `ubuntu:22.04` |
+   | Ubuntu 24.04 | `ubuntu:24.04` |
+   | Debian 12 | `debian:12` |
+   | Debian 13 | `debian:13` |
+
+3. **Set specs** — a form, in the units people actually type:
+   * RAM: `4G`, `512M` (a bare `4` means 4 GB)
+   * Disk: `40G`, `1T`
+   * Cores: `2`
+4. **Auto-renew** — toggle on/off.
+5. **Deploy** — builds the image on first use of that OS (a few minutes), then
+   boots the container, DMs the credentials and starts installing sshx.
+
+### What a VPS actually is
+
+* The image in `docker/vps-systemd.Dockerfile` is built once per OS and tagged
+  `miracle-vps:<distro>`. It installs `systemd`, `systemd-sysv` and
+  `openssh-server`, enables `ssh.service` and boots `/sbin/init`.
+* The container runs **privileged** with `cgroupns=host` and a writable
+  `/sys/fs/cgroup`, plus the tmpfs mounts systemd needs — so `systemctl`,
+  `service`, `journalctl` and unit files all work inside the VPS.
+* **Only its own RAM**: `mem_limit` and `memswap_limit` are both the sold
+  amount, so it cannot spill into the host or swap for more. CPU is capped with
+  `cpu_quota`/`cpu_period` from the core count.
+* Disk is passed to Docker as `storage_opt size=<disk>G`. On hosts whose storage
+  driver supports quotas (xfs + pquota, btrfs) that is a hard limit; on plain
+  overlay2 Docker ignores it and the value is the advertised allocation only.
+
+---
 
 ## Commands
 
 | Command | Who | What it does |
 | --- | --- | --- |
-| `>create @user <RAM> <cores> <disk> <y\|n>` | staff | Deploy a VPS. `y` = auto-renew, `n` = expires after `VPS_TTL_DAYS` |
-| `>reinstall @user` | staff | Delete the VPS **with its data** and rebuild it (new passwords, new ports) |
-| `>manage [@user]` | owner / staff | Button panel: SSHX, SSH, TMATE, START, STOP, RESTART |
-| `>sshx [@user]` | owner / staff | Install/start sshx, DM the link |
-| `>ssh [@user]` | owner / staff | DM the SSH + noVNC credentials |
-| `>tmate [@user]` | owner / staff | Start a tmate session, DM the ssh command |
-| `>repair [@user]` | staff | Reinstall sshx + tmate inside a VPS (the "sshx isn't working" fix) |
-| `>start` / `>stop` / `>restart` `[@user]` | owner / staff | Power actions |
-| `>myvps` | owner | Status panel for your own VPS |
-| `>delete vps @user` / `>delete vps all` | staff | Delete one VPS or all of them (confirmation buttons) |
-| `>renew @user <y\|n>` | staff | Toggle auto-renew and reset the expiry date |
-| `>vpslist` | staff | Every deployed VPS with live status |
-| `>stats` | staff | Docker host + bot statistics |
-| `>admin add @user` / `>admin remove @user` / `>admin list` | owner only | Manage the staff list |
-| `>uptime`, `>ping`, `>help` | everyone | Basics |
+| `>create @user` | staff | Deployment wizard: node → OS → specs |
+| `>reinstall @user` | staff | Delete the VPS and deploy a fresh one (same OS + plan, new passwords/ports) |
+| `>repair [@user]` | staff | Reinstall sshx inside the VPS |
+| `>delete vps @user` / `>delete vps all` | staff | Remove one VPS or everything |
+| `>renew @user <y\|n>` | staff | Toggle auto-renew and reset the timer |
+| `>vpslist` | staff | Every VPS with live status |
+| `>stats` | staff | Engine status (host hardware is never shown) |
+| `>admin add/remove/list` | owner | Manage staff |
+| `>manage [@user]` | owner/staff | Control panel |
+| `>myvps` | owner | Your VPS at a glance |
+| `>ssh [@user]` | owner/staff | SSH host, port and root password by DM |
+| `>sshx [@user]` | owner/staff | Browser terminal link by DM |
+| `>start` / `>stop` / `>restart` | owner/staff | Power actions |
+| `>ping` / `>uptime` / `>help` | everyone | Info |
 
-Users can only ever act on their own VPS (staff can act on anyone's).
+**Panel buttons:** `SSHX` (sshx link in DM) · `SSH` (credentials in DM) ·
+`START` · `STOP` · `RESTART`. Panels are registered at startup, so they keep
+working after a restart.
 
-## sshx and tmate
+Members only ever see their own plan — RAM, cores, disk, OS, node label, port.
+Host CPU, RAM, kernel and OS are never displayed anywhere.
 
-Both tools run **inside the VPS container**, so they never need a public port or
-any host configuration — they dial out to their relay.
+---
 
-- **sshx** (`curl -sSf https://sshx.io/get | sh`, then `sshx`) prints a link such
-  as `sshx.io/s/bRPTeBxXiY#YKcwyLj03r0tik`. Note there is **no `https://`** in
-  what sshx prints — the old parser only looked for full URLs, which is exactly
-  why links were "never created". The bot now accepts the bare form and stores
-  `https://sshx.io/s/...` for the DM.
-- **tmate** (`tmate -S /tmp/tmate.sock new-session -d`, then `tmate ... display -p
-  '#{tmate_ssh}'`) gives an `ssh xxxx@nyc1.tmate.io` command that works from any
-  terminal, plus a web view.
+## sshx (browser terminal)
 
-After `>create` the bot installs the tools automatically (about a minute,
-depending on package downloads), starts sshx, saves the link and DMs it to the
-owner. The 15-minute maintenance loop retries any VPS that is still missing
-tools, so a temporary network hiccup heals itself.
+`>create` installs sshx inside the VPS in the background and DMs the owner a
+link like `https://sshx.io/s/xxxxxxxx#token`. Pressing **SSHX** runs sshx again
+inside that container and sends the fresh link to the owner's DMs — the link is
+never posted in a channel.
 
-### The shell script that fixes it
+If sshx never appears:
 
-`scripts/fix.sh` is the "do it by hand, right now" command. Run it **on the
-Docker host**, from the `GTX-V1` folder:
-
-```bash
-chmod +x scripts/*.sh
-sudo ./scripts/fix.sh              # install sshx + tmate in every VPS
-sudo ./scripts/fix.sh --live       # install, then start them and print the links
-sudo ./scripts/fix.sh --live gtx-abc-1234   # just one VPS
-sudo ./scripts/fix.sh --list       # see which VPS containers exist
-sudo ./scripts/fix.sh --rebuild    # also rebuild + restart the bot container
+```sh
+sudo ./scripts/fix.sh --live          # every VPS, install + start + print links
+sudo ./scripts/fix.sh --live gtx-abc-1234
+sudo ./scripts/fix.sh --list
+sudo ./scripts/fix.sh --rebuild       # also rebuild + restart the bot
 ```
 
-It streams `scripts/bootstrap-vps.sh` into each container with
-`docker exec -i ... sh -s`, so nothing has to be installed on the host and no
-image change is needed. The same script is what the bot itself uses — identical
-code, one place to fix bugs.
+The scripts are plain POSIX `sh`, so they work on Alpine (busybox ash).
 
-`scripts/bootstrap-vps.sh` (inside a VPS) supports:
+---
 
-```bash
-sh bootstrap-vps.sh install   # install sshx + tmate only
-sh bootstrap-vps.sh sshx      # install if needed, start, print the link
-sh bootstrap-vps.sh tmate     # install if needed, start, print ssh/web
-sh bootstrap-vps.sh all       # both
-sh bootstrap-vps.sh status    # what is installed / running
+## Nodes
+
+`NODES` in `.env` is the node list the wizard offers:
+
+```env
+NODES=main
+NODES=main,node-2=tcp://10.0.0.5:2375
+NODES=eu=unix:///var/run/docker.sock,us=ssh://root@10.0.0.9
 ```
 
-It tries the official sshx installer first, then falls back to the static
-release tarball from `sshx.s3.amazonaws.com`, installs `curl`/`tar`/`procps`/
-`tmate` through apt, apk, dnf, yum, zypper or pacman depending on the image, and
-tolerates every step failing — the bot always gets a readable error.
+A bare name uses the daemon the bot is mounted onto. `name=url` points at a
+remote Docker endpoint (make sure it is authenticated — a plain TCP socket is
+root on that machine).
 
-## Setup
+---
 
-### 1. Create the Discord application
+## Scripts
 
-1. Open <https://discord.com/developers/applications> → **New Application**.
-2. **Bot** tab → **Reset Token** → copy the token.
-3. Still on **Bot**, enable **Message Content Intent** and **Server Members Intent**.
-4. **OAuth2 → URL Generator**: scopes `bot`, permissions `Send Messages`,
-   `Embed Links`, `Read Message History`. Invite the bot with that URL.
-5. Enable Discord's developer mode and copy your own user ID (that is `BOT_OWNER_ID`).
+| Script | Where | Purpose |
+| --- | --- | --- |
+| `scripts/bootstrap-vps.sh` | inside the VPS | installs/starts sshx, reports `MIRACLE_*` lines |
+| `scripts/fix.sh` | Docker host | repairs sshx in every VPS |
+| `scripts/token-fix.sh` | Docker host | fixes `Improper token has been passed` |
+| `scripts/update.sh` | Docker host | updates the whole bot: files, image, container |
+| `docker/vps-systemd.Dockerfile` | build host | recipe for the customer images |
 
-### 2. Configure
+---
 
-```bash
-cd GTX-V1
-cp .env.example .env
-# edit .env: DISCORD_TOKEN, BOT_OWNER_ID, PUBLIC_HOST
+## Updating
+
+One command, on the Docker host, in the bot folder:
+
+```sh
+./scripts/update.sh                       # rebuild the image, restart, keep data
+./scripts/update.sh --from GTX-V1.zip     # install a newer package, then rebuild
+./scripts/update.sh --images              # also pre-build the four VPS images
+./scripts/update.sh --check               # show what it would do, change nothing
+./scripts/update.sh --no-deploy           # copy files only
+./scripts/update.sh --no-backup
 ```
 
-`PUBLIC_HOST` is the address users connect to (the host's public IP or DNS name).
-Ports `20000+`, `30000+` and `40000+` must be reachable from the internet.
+What it does:
 
-### 3. Run it
+1. backs up `.env`, `data/` and the current code to `backups/miracle-<date>.tar.gz`
+2. with `--from`, unpacks the package and replaces the code (`bot.py`, `core/`,
+   `cogs/`, `scripts/`, `docker/`, `Dockerfile`, `requirements.txt`)
+3. keeps your `.env`, `data/` (VPS records and passwords) untouched, and never
+   overwrites a customised `docker-compose.yml` — the new one lands next to it
+   as `docker-compose.yml.new`
+4. rebuilds the bot image, recreates the container and waits until it is
+   `running`, then prints the last log lines
 
-```bash
-docker compose up -d --build
-docker compose logs -f
-```
+It updates the folder the script lives in, so run the copy that belongs to your
+install. Alpine needs `apk add docker docker-cli-compose unzip`.
 
-That is the whole install. The bot container has no systemd inside; it runs
-`python -u bot.py` as PID 1 under `tini` and restarts itself if it crashes.
-
-### 4. Host requirements
-
-- Docker Engine on Linux, with the socket reachable at `/var/run/docker.sock`.
-- KVM for VM-style images: `ls -l /dev/kvm` must exist and the host CPU must
-  expose virtualisation (`egrep -c '(vmx|svm)' /proc/cpuinfo`). Set
-  `REQUIRE_KVM=false` if your image does not need it.
-- Enough disk for the image + one volume per VPS.
-- Outbound internet inside the VPS containers (sshx and tmate connect outward).
-
-## How deployment maps to Docker
-
-Each `>create` produces the equivalent of:
-
-```bash
-docker run -d \
-  --name gtx-hopey-1234 \
-  --restart unless-stopped \
-  --device /dev/kvm \
-  -p <ssh_port>:2222 -p <novnc_port>:6080 -p <web_port>:8006 \
-  -v gtx-hopey-1234-data:/vm \
-  -e RAM=8192 -e CPU=4 -e DISK=64 \
-  -e ROOT_PASS=<random 20 chars> \
-  -e VNC_PASS=<random 8 chars> \
-  -e BRAND_NAME="Debian" -e BRAND_VERSION="13" \
-  hopingboyz/debian13vm
-```
-
-Ports, passwords and the name are generated per VPS; the name uses the member's
-display name plus the last digits of their ID, so it stays readable and unique.
-`>reinstall` runs exactly the same thing again for a member who already has a
-VPS, after removing the old container and volume.
-
-## Data and secrets
-
-- `data/data.json` holds VPS records (including root/VNC passwords), the admin
-  list, expiry timestamps and the last sshx/tmate sessions. It is mounted from
-  the host and git-ignored.
-- The Docker socket is effectively root on the host. Run this bot only on a
-  machine you control and keep the token and `.env` private.
-- sshx / tmate links and passwords are delivered by DM only. If a user has DMs
-  closed the bot refuses to post them in a channel and says what to change.
-
-## Renewal behaviour
-
-- `y` (auto-renew on): the background task extends the expiry date whenever it
-  gets close, so the VPS stays up.
-- `n` (auto-renew off): the VPS expires after `VPS_TTL_DAYS`. The owner gets a DM
-  three days before, then at expiry the container is stopped (the disk is kept).
-  Staff can bring it back with `>renew @user y` followed by `>start @user`.
+---
 
 ## Troubleshooting
 
 | Symptom | Fix |
 | --- | --- |
+| `Improper token has been passed` / `401 Unauthorized` | run `./scripts/token-fix.sh` (verifies the token, rewrites `.env`, recreates the container) |
 | `Cannot reach the Docker daemon` at startup | `/var/run/docker.sock` not mounted, or the process lacks permission |
-| `KVM is not available on this host` | enable nested virtualisation, expose `/dev/kvm`, or set `REQUIRE_KVM=false` |
-| Image pull fails | log in to the registry or pre-pull the image on the host |
-| `sshx did not publish a link` | run `sudo ./scripts/fix.sh --live` on the host, then `>repair @user`; check the VPS has internet |
-| sshx link missing for one VPS only | `>repair @user` (reinstalls sshx + tmate), or `./scripts/fix.sh --live <container>` |
-| `tmate is not available for this image` | the image has no `tmate` package; sshx still works, use it instead |
-| Buttons say "interaction failed" | the bot was restarted before the panel was registered — run `>manage` once; new panels persist |
-| `Cannot read the VPS bootstrap script` | rebuild the bot: `docker compose up -d --build` (it ships `scripts/`) |
+| Image build fails | the host needs internet access to pull `ubuntu:22.04` / `debian:13`; check `docker pull debian:13` by hand |
+| `systemctl` fails inside the VPS | the container must run privileged with `cgroupns=host` (the bot does this) — do not `docker run` it by hand |
+| `sshx did not publish a link` | `sudo ./scripts/fix.sh --live`, then `>repair @user`; check the VPS can reach the internet |
+| sshx link missing for one VPS only | `>repair @user`, or `./scripts/fix.sh --live <container>` |
+| Buttons say "interaction failed" | the bot restarted before the panel was registered — run `>manage` once |
+| `Cannot read the VPS bootstrap script` | rebuild the bot: `docker compose up -d --build` |
 | User gets no DMs | they must allow DMs from server members |
+
+---
 
 ## Project layout
 
@@ -195,23 +202,31 @@ VPS, after removing the old container and volume.
 GTX-V1/
 ├── bot.py                    # entrypoint, intents, error handling, panel restore
 ├── core/
-│   ├── config.py             # environment settings
-│   ├── docker_manager.py     # all Docker calls (async, no CLI) + bootstrap runner
-│   ├── provisioning.py       # installs tools / starts sshx after a deployment
+│   ├── config.py             # environment settings + node list
+│   ├── distros.py            # Ubuntu/Debian catalogue
+│   ├── docker_manager.py     # Docker calls per node, image builds, systemd flags
+│   ├── provisioning.py       # root password + sshx after a deployment
 │   ├── store.py              # JSON persistence
 │   ├── ui.py                 # premium embeds + persistent button views
 │   ├── checks.py             # staff check
-│   └── utils.py
+│   └── utils.py              # size parsing (`4G`, `40G`), formatting
 ├── cogs/
-│   ├── vps.py                # create, reinstall, manage, ssh, sshx, tmate, repair, power
+│   ├── vps.py                # create wizard, reinstall, manage, ssh, sshx, power
 │   ├── admin.py              # admin, delete, renew, vpslist, stats
 │   ├── general.py            # help, ping, uptime
-│   └── tasks.py              # renewals, expiry, tool maintenance
+│   └── tasks.py              # renewals, expiry, sshx self-healing
+├── docker/
+│   └── vps-systemd.Dockerfile
 ├── scripts/
-│   ├── bootstrap-vps.sh      # runs inside a VPS: installs/starts sshx + tmate
-│   └── fix.sh                # runs on the host: one-command repair
+│   ├── bootstrap-vps.sh
+│   ├── fix.sh
+│   ├── token-fix.sh
+│   └── update.sh
+├── VERSION
 ├── Dockerfile
 ├── docker-compose.yml
-├── requirements.txt
 └── .env.example
 ```
+
+Secrets live in `.env` and `data/data.json` (root passwords). Both are
+git-ignored — never share them.

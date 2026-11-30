@@ -1,9 +1,10 @@
 """The "make it genuinely ready" routine shared by create, reinstall and the
 background maintenance loop.
 
-A container that has just started is not yet useful: sshx and tmate have to be
-installed inside it.  Doing that in the background keeps `>create` instant and
-means a VPS is always one click away from a working browser terminal.
+A container that has just started is not yet useful: the root password has to
+be applied and sshx has to be installed inside it.  Doing that in the
+background keeps `>create` instant and means a VPS is always one click away
+from a working browser terminal.
 """
 
 from __future__ import annotations
@@ -28,7 +29,6 @@ log = logging.getLogger("miracle.provision")
 class ProvisionResult:
     installed: bool = False
     sshx_url: str | None = None
-    tmate_ssh: str | None = None
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -51,15 +51,20 @@ async def provision_vps(
     vps: VPS,
     *,
     start_sshx: bool = True,
-    start_tmate: bool = False,
     notify: bool = False,
 ) -> ProvisionResult:
-    """Install the remote-access tools inside a VPS and optionally start them."""
+    """Apply the root password, install sshx and optionally start it."""
 
     result = ProvisionResult()
 
     try:
-        await bot.docker.install_tools(vps.name)
+        await bot.docker.set_root_password(vps.name, vps.node, vps.root_pass)
+    except VPSRuntimeError as exc:
+        # Not fatal: the password is also applied on the next maintenance pass.
+        log.warning("Could not set the root password for %s: %s", vps.name, exc)
+
+    try:
+        await bot.docker.install_tools(vps.name, vps.node)
     except VPSRuntimeError as exc:
         log.warning("Tool install failed for %s: %s", vps.name, exc)
         result.errors.append(str(exc))
@@ -70,24 +75,12 @@ async def provision_vps(
 
     if start_sshx:
         try:
-            result.sshx_url = await bot.docker.start_sshx(vps.name)
+            result.sshx_url = await bot.docker.start_sshx(vps.name, vps.node)
         except VPSRuntimeError as exc:
             log.warning("sshx failed for %s: %s", vps.name, exc)
             result.errors.append(str(exc))
         else:
             await bot.store.update(vps.name, sshx_url=result.sshx_url)
-
-    if start_tmate:
-        try:
-            session = await bot.docker.start_tmate(vps.name)
-        except VPSRuntimeError as exc:
-            log.warning("tmate failed for %s: %s", vps.name, exc)
-            result.errors.append(str(exc))
-        else:
-            result.tmate_ssh = session.get("ssh")
-            await bot.store.update(
-                vps.name, tmate_ssh=result.tmate_ssh, tmate_web=session.get("web")
-            )
 
     if notify:
         if result.sshx_url:

@@ -15,11 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from core.distros import DEFAULT_DISTRO
 from core.utils import iso, parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 @dataclass
@@ -33,20 +34,15 @@ class VPS:
     disk: int
     renew: bool
     root_pass: str
-    vnc_pass: str
     ssh_port: int
-    novnc_port: int
-    web_port: int
-    image: str
-    volume: str
-    created_at: str
+    distro: str = DEFAULT_DISTRO
+    node: str = "main"
+    image: str = ""
+    volume: str = ""
+    created_at: str = ""
     expires_at: str | None = None
     sshx_url: str | None = None
-    tmate_ssh: str | None = None
-    tmate_web: str | None = None
     tools_ready: bool = False
-    brand_name: str = "Debian"
-    brand_version: str = "13"
     last_state: str = "unknown"
 
     def created_dt(self):

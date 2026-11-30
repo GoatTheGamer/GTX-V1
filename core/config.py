@@ -7,10 +7,13 @@ bot.py).  See .env.example for a documented list.
 from __future__ import annotations
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
 from dotenv import load_dotenv
+
+from core.distros import DEFAULT_DISTRO
 
 load_dotenv()
 
@@ -50,20 +53,54 @@ def _env_optional_int(name: str) -> int | None:
 
 
 @dataclass(frozen=True)
+class Node:
+    """One Docker endpoint the bot can deploy to.
+
+    `name` is what the create menu shows, `url` is an optional Docker endpoint
+    (unix:///var/run/docker.sock, tcp://10.0.0.5:2375, ssh://...).  Without a
+    url the bot uses the daemon it is mounted onto.
+    """
+
+    name: str
+    url: str | None = None
+
+    @property
+    def label(self) -> str:
+        return self.name.replace("-", " ").replace("_", " ").title()
+
+
+def _parse_nodes(raw: str) -> tuple[Node, ...]:
+    nodes: list[Node] = []
+    seen: set[str] = set()
+    for chunk in re.split(r"[,;]", raw or ""):
+        item = chunk.strip()
+        if not item:
+            continue
+        if "=" in item:
+            name, url = item.split("=", 1)
+            name = name.strip().lower()
+            url = url.strip() or None
+        else:
+            name, url = item.lower(), None
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        nodes.append(Node(name=name, url=url))
+    if not nodes:
+        nodes.append(Node("main"))
+    return tuple(nodes)
+
+
+@dataclass(frozen=True)
 class Settings:
     """Immutable snapshot of the bot configuration."""
 
     token: str
     owner_id: int
     prefix: str
-    image: str
-    brand_name: str
-    brand_version: str
     public_host: str
     data_dir: Path
     log_level: str
-    kvm_device: str
-    require_kvm: bool
     vps_ttl_days: int
     ram_min: int
     ram_max: int
@@ -72,12 +109,12 @@ class Settings:
     disk_min: int
     disk_max: int
     ssh_port_base: int
-    novnc_port_base: int
-    web_port_base: int
     port_span: int
     guild_id: int | None
     tools_auto_install: bool
     bootstrap_script: str | None
+    nodes: tuple[Node, ...]
+    default_distro: str
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -101,14 +138,9 @@ class Settings:
             token=token,
             owner_id=owner_id,
             prefix=_env("PREFIX", ">") or ">",
-            image=_env("VPS_IMAGE", "hopingboyz/debian13vm"),
-            brand_name=_env("BRAND_NAME", "Debian"),
-            brand_version=_env("BRAND_VERSION", "13"),
             public_host=_env("PUBLIC_HOST", ""),
             data_dir=Path(_env("DATA_DIR", "data")).expanduser(),
             log_level=_env("LOG_LEVEL", "INFO").upper(),
-            kvm_device=_env("KVM_DEVICE", "/dev/kvm"),
-            require_kvm=_env_bool("REQUIRE_KVM", True),
             vps_ttl_days=max(1, _env_int("VPS_TTL_DAYS", 30)),
             ram_min=ram_min,
             ram_max=ram_max,
@@ -117,14 +149,24 @@ class Settings:
             disk_min=disk_min,
             disk_max=disk_max,
             ssh_port_base=_env_int("SSH_PORT_BASE", 20000),
-            novnc_port_base=_env_int("NOVNC_PORT_BASE", 30000),
-            web_port_base=_env_int("WEB_PORT_BASE", 40000),
             port_span=_env_int("PORT_SPAN", 1000),
             guild_id=_env_optional_int("GUILD_ID"),
             tools_auto_install=_env_bool("TOOLS_AUTO_INSTALL", True),
             bootstrap_script=_env("BOOTSTRAP_SCRIPT", "") or None,
+            nodes=_parse_nodes(_env("NODES", "main")),
+            default_distro=_env("DEFAULT_DISTRO", DEFAULT_DISTRO),
         )
 
     @property
     def display_host(self) -> str:
         return self.public_host or "your-server-ip"
+
+    @property
+    def default_node(self) -> str:
+        return self.nodes[0].name
+
+    def node(self, name: str) -> Node:
+        for node in self.nodes:
+            if node.name == name:
+                return node
+        return self.nodes[0]

@@ -1,32 +1,33 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # ===========================================================================
 #  Miracle VM1 - fix.sh
 #
-#  One command that repairs sshx / tmate inside your VPS containers.
+#  One command that repairs sshx inside your VPS containers.
 #  Run it on the Docker HOST (the machine running the bot), not inside a VPS.
+#  Works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch.
 #
-#    ./scripts/fix.sh                  # install sshx + tmate in every VPS
-#    ./scripts/fix.sh --live           # install, then start sshx + tmate and
-#                                      # print their links
+#    ./scripts/fix.sh                  # install sshx in every VPS
+#    ./scripts/fix.sh --live           # install, then start sshx + print links
 #    ./scripts/fix.sh --live gtx-abc-1234
 #                                      # same, but only for named containers
 #    ./scripts/fix.sh --rebuild        # rebuild + restart the bot container too
 #    ./scripts/fix.sh --list           # show the VPS containers it can see
 #
-#  The heavy lifting is done by bootstrap-vps.sh, which is streamed into each
-#  container, so nothing has to be installed on the host.
+#  Alpine prerequisites:
+#    apk add docker docker-cli-compose
+#    rc-update add docker default && rc-service docker start
 # ===========================================================================
-set -euo pipefail
+set -eu
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 BOOTSTRAP="${SCRIPT_DIR}/bootstrap-vps.sh"
 ACTION="install"
 REBUILD=0
 LIST_ONLY=0
-TARGETS=()
+TARGETS=""
 
 usage() {
-    sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -38,12 +39,13 @@ for arg in "$@"; do
         --rebuild) REBUILD=1 ;;
         --list) LIST_ONLY=1 ;;
         -*) echo "unknown option: $arg" >&2; usage 1 ;;
-        *) TARGETS+=("$arg") ;;
+        *) TARGETS="$TARGETS $arg" ;;
     esac
 done
 
 if ! command -v docker >/dev/null 2>&1; then
     echo "error: the docker CLI is not installed on this machine." >&2
+    echo "       Alpine: apk add docker docker-cli-compose" >&2
     exit 1
 fi
 
@@ -57,32 +59,31 @@ if [ ! -f "$BOOTSTRAP" ]; then
     exit 1
 fi
 
+# Prefer the bot's label, fall back to anything named gtx-*.
 find_containers() {
-    # Prefer the bot's label, fall back to anything named gtx-*.
-    local labeled
-    labeled="$(docker ps -a --filter "label=miracle.vps=1" --format '{{.Names}}' || true)"
+    labeled=$(docker ps -a --filter "label=miracle.vps=1" --format '{{.Names}}' 2>/dev/null || true)
     if [ -n "$labeled" ]; then
         printf '%s\n' "$labeled"
-        return
+    else
+        docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^gtx-' || true
     fi
-    docker ps -a --format '{{.Names}}' | grep -E '^gtx-' || true
 }
 
-if [ "${#TARGETS[@]}" -gt 0 ]; then
-    CONTAINERS=("${TARGETS[@]}")
+if [ -n "$TARGETS" ]; then
+    CONTAINERS="$TARGETS"
 else
-    mapfile -t CONTAINERS < <(find_containers)
+    CONTAINERS=$(find_containers)
 fi
 
-if [ "${#CONTAINERS[@]}" -eq 0 ]; then
+if [ -z "$CONTAINERS" ]; then
     echo "No VPS containers found. Deploy one with '>create' first."
     [ "$REBUILD" -eq 1 ] || exit 0
 fi
 
 if [ "$LIST_ONLY" -eq 1 ]; then
-    printf 'VPS containers:\n'
-    for name in "${CONTAINERS[@]}"; do
-        state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
+    echo "VPS containers:"
+    for name in $CONTAINERS; do
+        state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)
         printf '  %-32s %s\n' "$name" "$state"
     done
     exit 0
@@ -93,29 +94,25 @@ echo "Using bootstrap: ${BOOTSTRAP}"
 echo
 
 FAILED=0
-for name in "${CONTAINERS[@]}"; do
-    state="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
+for name in $CONTAINERS; do
+    state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)
     if [ "$state" != "running" ]; then
         echo "== ${name}: ${state}, starting it first"
-        docker start "$name" >/dev/null 2>&1 || {
+        if ! docker start "$name" >/dev/null 2>&1; then
             echo "   could not start ${name}, skipping"
             FAILED=1
             continue
-        }
+        fi
         sleep 3
     fi
 
     echo "== ${name}"
-    output="$(docker exec -i -e MIRACLE_ACTION="$ACTION" "$name" sh -s < "$BOOTSTRAP" 2>&1 || true)"
+    output=$(docker exec -i -e MIRACLE_ACTION="$ACTION" "$name" sh -s <"$BOOTSTRAP" 2>&1 || true)
     printf '%s\n' "$output" | while IFS= read -r line; do
         case "$line" in
-            MIRACLE_SSHX_URL=*) printf '   sshx  : %s\n' "${line#*=}" ;;
-            MIRACLE_TMATE_SSH=*) printf '   tmate : %s\n' "${line#*=}" ;;
-            MIRACLE_TMATE_WEB=*) printf '   web   : %s\n' "${line#*=}" ;;
-            MIRACLE_TMATE_WEB_RO=*) printf '   read  : %s\n' "${line#*=}" ;;
-            MIRACLE_SSHX_BIN=*) printf '   sshx binary : %s\n' "${line#*=}" ;;
-            MIRACLE_SSHX_ERROR=*) printf '   sshx error  : %s\n' "${line#*=}" ;;
-            MIRACLE_TMATE_ERROR=*) printf '   tmate error : %s\n' "${line#*=}" ;;
+            MIRACLE_SSHX_URL=*) printf '   sshx       : %s\n' "${line#*=}" ;;
+            MIRACLE_SSHX_BIN=*) printf '   sshx binary: %s\n' "${line#*=}" ;;
+            MIRACLE_SSHX_ERROR=*) printf '   sshx error : %s\n' "${line#*=}" ;;
             MIRACLE_TIME=*) ;;
             *) ;;
         esac
@@ -131,7 +128,11 @@ done
 
 if [ "$REBUILD" -eq 1 ]; then
     echo "== rebuilding the bot container"
-    (cd "${SCRIPT_DIR}/.." && docker compose up -d --build)
+    if docker compose version >/dev/null 2>&1; then
+        (cd "${SCRIPT_DIR}/.." && docker compose up -d --build)
+    else
+        (cd "${SCRIPT_DIR}/.." && docker-compose up -d --build)
+    fi
 fi
 
 if [ "$FAILED" -eq 1 ]; then

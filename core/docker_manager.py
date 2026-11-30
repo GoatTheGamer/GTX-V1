@@ -3,6 +3,10 @@
 The bot itself runs inside a container without systemd, so every VPS action
 goes through the Docker socket instead of shelling out to `systemctl` or a
 local `docker` binary.
+
+A VPS is a *systemd* container: the image built from `docker/vps-systemd.Dockerfile`
+boots `/sbin/init`, runs privileged so systemd can manage units, and is capped
+to exactly the RAM / CPU the customer picked.
 """
 
 from __future__ import annotations
@@ -15,10 +19,11 @@ from pathlib import Path
 from typing import Any
 
 import docker
-from docker.errors import APIError, DockerException, ImageNotFound, NotFound
+from docker.errors import APIError, BuildError, DockerException, ImageNotFound, NotFound
 from docker.models.containers import Container
 
 from core.config import Settings
+from core.distros import Distro, get_distro, image_tag
 from core.store import VPS
 from core.utils import truncate
 
@@ -30,15 +35,17 @@ SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
 
 MARK_RE = re.compile(r"^MIRACLE_([A-Z0-9_]+)=(.*)$", re.MULTILINE)
 BOOTSTRAP_RELPATH = Path("scripts") / "bootstrap-vps.sh"
+VPS_DOCKERFILE_DIR = Path(__file__).resolve().parent.parent / "docker"
+VPS_DOCKERFILE = "vps-systemd.Dockerfile"
 _SCRIPT_CACHE: str | None = None
 
 
-def load_bootstrap_script(override: str | None = None) -> str:
-    """Read scripts/bootstrap-vps.sh (the in-VPS installer).
+class VPSRuntimeError(RuntimeError):
+    """A failure the bot can explain to a human."""
 
-    The script lives in the image next to bot.py, so the bot and the host-side
-    `scripts/fix.sh` always run exactly the same code.
-    """
+
+def load_bootstrap_script(override: str | None = None) -> str:
+    """Read scripts/bootstrap-vps.sh (the in-VPS installer)."""
     global _SCRIPT_CACHE
     if _SCRIPT_CACHE is not None and not override:
         return _SCRIPT_CACHE
@@ -55,28 +62,34 @@ def load_bootstrap_script(override: str | None = None) -> str:
     return text
 
 
-class VPSRuntimeError(RuntimeError):
-    """A failure the bot can explain to a human."""
-
-
 class DockerManager:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
-        self._client: docker.DockerClient | None = None
+        self._clients: dict[str, docker.DockerClient] = {}
 
-    @property
-    def client(self) -> docker.DockerClient:
-        if self._client is None:
-            self._client = docker.from_env()
-        return self._client
+    # ------------------------------------------------------------------ nodes
+    def client(self, node: str | None = None) -> docker.DockerClient:
+        name = (node or self.settings.default_node).lower()
+        cached = self._clients.get(name)
+        if cached is not None:
+            return cached
+        config = self.settings.node(name)
+        try:
+            if config.url:
+                client = docker.DockerClient(base_url=config.url, timeout=180)
+            else:
+                client = docker.from_env(timeout=180)
+        except DockerException as exc:
+            raise VPSRuntimeError(f"Node `{config.label}` is not reachable: {exc}") from exc
+        self._clients[name] = client
+        return client
 
     # ------------------------------------------------------------------ setup
     async def connect(self) -> str:
-        """Ping the daemon and return its version."""
-
         def _ping() -> str:
-            self.client.ping()
-            return str(self.client.version().get("Version", "unknown"))
+            client = self.client(self.settings.default_node)
+            client.ping()
+            return str(client.version().get("Version", "unknown"))
 
         try:
             return await asyncio.to_thread(_ping)
@@ -87,19 +100,17 @@ class DockerManager:
             ) from exc
 
     async def info(self) -> dict[str, Any]:
+        """Engine facts only - never the host's CPU / RAM / disks."""
+
         def _run() -> dict[str, Any]:
-            data = self.client.info()
+            client = self.client()
+            data = client.info()
             return {
-                "version": self.client.version().get("Version", "unknown"),
-                "engine_os": data.get("OperatingSystem", "unknown"),
-                "kernel": data.get("KernelVersion", "unknown"),
+                "version": client.version().get("Version", "unknown"),
                 "containers": data.get("Containers", 0),
                 "containers_running": data.get("ContainersRunning", 0),
                 "containers_stopped": data.get("ContainersStopped", 0),
                 "images": data.get("Images", 0),
-                "cpus": data.get("NCPU", 0),
-                "mem_total": data.get("MemTotal", 0),
-                "driver": data.get("Driver", "unknown"),
             }
 
         try:
@@ -108,20 +119,14 @@ class DockerManager:
             raise VPSRuntimeError(f"Docker did not answer: {exc}") from exc
 
     # ------------------------------------------------------------------ ports
-    async def allocate_ports(self) -> tuple[int, int, int]:
-        used = await self._used_host_ports()
-        settings = self.settings
-        ssh_port = await self._pick_port(settings.ssh_port_base, settings.port_span, used)
-        used.add(ssh_port)
-        novnc_port = await self._pick_port(settings.novnc_port_base, settings.port_span, used)
-        used.add(novnc_port)
-        web_port = await self._pick_port(settings.web_port_base, settings.port_span, used)
-        return ssh_port, novnc_port, web_port
+    async def allocate_ssh_port(self, node: str) -> int:
+        used = await self._used_host_ports(node)
+        return await self._pick_port(self.settings.ssh_port_base, self.settings.port_span, used, node)
 
-    async def _used_host_ports(self) -> set[int]:
+    async def _used_host_ports(self, node: str) -> set[int]:
         def _run() -> set[int]:
             ports: set[int] = set()
-            for container in self.client.containers.list(all=True):
+            for container in self.client(node).containers.list(all=True):
                 bindings = (container.attrs.get("HostConfig", {}) or {}).get("PortBindings") or {}
                 for entries in bindings.values():
                     for entry in entries or []:
@@ -135,7 +140,7 @@ class DockerManager:
         except DockerException as exc:
             raise VPSRuntimeError(f"Could not list Docker containers: {exc}") from exc
 
-    async def _pick_port(self, base: int, span: int, used: set[int]) -> int:
+    async def _pick_port(self, base: int, span: int, used: set[int], node: str) -> int:
         for offset in range(max(1, span)):
             port = base + offset
             if port in used:
@@ -157,72 +162,113 @@ class DockerManager:
                 return False
         return True
 
-    # ----------------------------------------------------------------- create
-    async def ensure_image(self) -> None:
-        def _run() -> None:
+    # ----------------------------------------------------------------- images
+    async def ensure_image(self, distro: Distro, node: str | None = None) -> str:
+        """Build `miracle-vps:<id>` from the vendor base image if it is missing."""
+        tag = image_tag(distro.id)
+        target = node or self.settings.default_node
+
+        def _run() -> str:
+            client = self.client(target)
             try:
-                self.client.images.get(self.settings.image)
-                return
+                client.images.get(tag)
+                return tag
             except ImageNotFound:
-                log.info("Image %s not present, pulling it now", self.settings.image)
-            try:
-                self.client.images.pull(self.settings.image)
-            except (APIError, DockerException) as exc:
+                pass
+
+            if not (VPS_DOCKERFILE_DIR / VPS_DOCKERFILE).is_file():
                 raise VPSRuntimeError(
-                    f"Could not pull `{self.settings.image}`: {exc}"
+                    f"Cannot build the VPS image: {VPS_DOCKERFILE_DIR / VPS_DOCKERFILE} is missing. "
+                    "Rebuild the bot (docker compose up -d --build) so the docker/ folder is included."
+                )
+            log.info("Building %s from %s (first deploy of this OS, this takes a few minutes)", tag, distro.base)
+            try:
+                client.images.build(
+                    path=str(VPS_DOCKERFILE_DIR),
+                    dockerfile=VPS_DOCKERFILE,
+                    tag=tag,
+                    buildargs={"BASE_IMAGE": distro.base},
+                    pull=True,
+                    rm=True,
+                    forcerm=True,
+                )
+            except BuildError as exc:
+                raise VPSRuntimeError(
+                    "Building the {0} image failed:\n```{1}```".format(
+                        distro.label, truncate(str(exc), 700)
+                    )
                 ) from exc
+            except (APIError, DockerException) as exc:
+                raise VPSRuntimeError(f"Could not build the {distro.label} image: {exc}") from exc
+            return tag
 
-        await asyncio.to_thread(_run)
+        return await asyncio.to_thread(_run)
 
+    # ----------------------------------------------------------------- create
     async def create(self, vps: VPS) -> None:
-        settings = self.settings
+        distro = get_distro(vps.distro)
+        vps.image = await self.ensure_image(distro, vps.node)
 
         def _run() -> None:
+            client = self.client(vps.node)
             kwargs: dict[str, Any] = {
                 "image": vps.image,
                 "name": vps.name,
+                "hostname": vps.name,
                 "detach": True,
                 "restart_policy": {"Name": "unless-stopped"},
-                "ports": {
-                    "2222/tcp": vps.ssh_port,
-                    "6080/tcp": vps.novnc_port,
-                    "8006/tcp": vps.web_port,
-                },
-                "volumes": {vps.volume: {"bind": "/vm", "mode": "rw"}},
+                "ports": {"22/tcp": vps.ssh_port},
                 "environment": {
-                    "RAM": str(vps.ram),
-                    "CPU": str(vps.cores),
-                    "DISK": str(vps.disk),
                     "ROOT_PASS": vps.root_pass,
-                    "VNC_PASS": vps.vnc_pass,
-                    "BRAND_NAME": vps.brand_name,
-                    "BRAND_VERSION": vps.brand_version,
+                    "container": "docker",
+                    "DEBIAN_FRONTEND": "noninteractive",
                 },
                 "labels": {
                     "miracle.vps": "1",
                     "miracle.owner": str(vps.owner_id),
                     "miracle.name": vps.name,
+                    "miracle.distro": vps.distro,
+                    "miracle.node": vps.node,
                 },
+                # systemd inside the container: full privileges, real cgroup
+                # namespace, and the writable tmpfs mountpoints it insists on.
+                "privileged": True,
+                "cgroupns": "host",
+                "security_opt": ["seccomp=unconfined"],
+                "tmpfs": {"/run": "exec,mode=755", "/run/lock": "exec,mode=1777", "/tmp": "exec,mode=1777"},
+                "volumes": {"/sys/fs/cgroup": {"bind": "/sys/fs/cgroup", "mode": "rw"}},
+                "stop_signal": "SIGRTMIN+3",
+                # The box may only use what was sold to it: RAM is a hard cap
+                # and swap is capped at the same value, so it cannot borrow more.
+                "mem_limit": f"{vps.ram}m",
+                "memswap_limit": f"{vps.ram}m",
+                "mem_reservation": f"{max(vps.ram // 2, 32)}m",
+                "cpu_period": 100000,
+                "cpu_quota": int(vps.cores) * 100000,
+                # Only honoured on storage drivers with quota support
+                # (xfs + pquota, btrfs); retried without it otherwise.
+                "storage_opt": {"size": f"{vps.disk}G"},
             }
-            if settings.require_kvm:
-                kwargs["devices"] = [f"{settings.kvm_device}:{settings.kvm_device}:rwm"]
-            self.client.containers.run(**kwargs)
+            try:
+                client.containers.run(**kwargs)
+            except APIError as exc:
+                message = str(exc)
+                if "storage-opt" not in message.lower() and "quota" not in message.lower():
+                    raise
+                log.info(
+                    "Storage driver does not enforce disk quotas, creating %s without one", vps.name
+                )
+                kwargs.pop("storage_opt", None)
+                client.containers.run(**kwargs)
 
-        await self.ensure_image()
         try:
             await asyncio.to_thread(_run)
         except ImageNotFound as exc:
             raise VPSRuntimeError(
-                f"The VPS image `{vps.image}` is not available and could not be pulled."
+                f"The VPS image `{vps.image}` is not available and could not be built."
             ) from exc
         except APIError as exc:
             message = str(exc)
-            if "kvm" in message.lower():
-                raise VPSRuntimeError(
-                    "KVM is not available on this host, so the VM cannot boot. Enable "
-                    "virtualisation/nested KVM and expose /dev/kvm, or set REQUIRE_KVM=false "
-                    "if your image does not need it."
-                ) from exc
             if "port is already allocated" in message.lower():
                 raise VPSRuntimeError(
                     "One of the allocated ports was taken at the same moment. Please try again."
@@ -232,19 +278,19 @@ class DockerManager:
             raise VPSRuntimeError(f"Docker error while creating the VPS: {exc}") from exc
 
     # -------------------------------------------------------------- lifecycle
-    async def get(self, name: str) -> Container | None:
+    async def get(self, name: str, node: str | None = None) -> Container | None:
         def _run() -> Container | None:
             try:
-                return self.client.containers.get(name)
+                return self.client(node).containers.get(name)
             except NotFound:
                 return None
 
         return await asyncio.to_thread(_run)
 
-    async def status(self, name: str) -> str:
+    async def status(self, name: str, node: str | None = None) -> str:
         def _run() -> str:
             try:
-                container = self.client.containers.get(name)
+                container = self.client(node).containers.get(name)
             except NotFound:
                 return "missing"
             container.reload()
@@ -255,10 +301,10 @@ class DockerManager:
         except DockerException:
             return "unknown"
 
-    async def _action(self, name: str, action: str) -> None:
+    async def _action(self, name: str, node: str | None, action: str) -> None:
         def _run() -> None:
             try:
-                container = self.client.containers.get(name)
+                container = self.client(node).containers.get(name)
             except NotFound as exc:
                 raise VPSRuntimeError(f"No container named `{name}` exists any more.") from exc
             getattr(container, action)()
@@ -272,19 +318,22 @@ class DockerManager:
         except DockerException as exc:
             raise VPSRuntimeError(f"Docker error while trying to {action}: {exc}") from exc
 
-    async def start(self, name: str) -> None:
-        await self._action(name, "start")
+    async def start(self, name: str, node: str | None = None) -> None:
+        await self._action(name, node, "start")
 
-    async def stop(self, name: str) -> None:
-        await self._action(name, "stop")
+    async def stop(self, name: str, node: str | None = None) -> None:
+        await self._action(name, node, "stop")
 
-    async def restart(self, name: str) -> None:
-        await self._action(name, "restart")
+    async def restart(self, name: str, node: str | None = None) -> None:
+        await self._action(name, node, "restart")
 
-    async def remove(self, name: str, *, volume: str | None = None, missing_ok: bool = True) -> bool:
+    async def remove(
+        self, name: str, node: str | None = None, *, volume: str | None = None, missing_ok: bool = True
+    ) -> bool:
         def _run() -> bool:
+            client = self.client(node)
             try:
-                container = self.client.containers.get(name)
+                container = client.containers.get(name)
             except NotFound:
                 removed = False
             else:
@@ -292,7 +341,7 @@ class DockerManager:
                 removed = True
             if volume:
                 try:
-                    self.client.volumes.get(volume).remove(force=True)
+                    client.volumes.get(volume).remove(force=True)
                 except (NotFound, APIError) as exc:
                     log.warning("Could not remove volume %s: %s", volume, exc)
             return removed
@@ -305,10 +354,12 @@ class DockerManager:
             raise VPSRuntimeError(f"Docker error while deleting the VPS: {exc}") from exc
 
     # -------------------------------------------------------------------- exec
-    async def exec(self, name: str, command: list[str], *, timeout: float = 30.0) -> tuple[int, str]:
+    async def exec(
+        self, name: str, node: str | None, command: list[str], *, timeout: float = 30.0
+    ) -> tuple[int, str]:
         def _run() -> tuple[int, str]:
             try:
-                container = self.client.containers.get(name)
+                container = self.client(node).containers.get(name)
             except NotFound as exc:
                 raise VPSRuntimeError(f"No container named `{name}` exists any more.") from exc
             result = container.exec_run(command, demux=False, tty=False)
@@ -330,16 +381,13 @@ class DockerManager:
 
     # ------------------------------------------------------------- bootstrap
     async def run_bootstrap(
-        self, name: str, action: str, *, timeout: float = 300.0
+        self, name: str, node: str | None, action: str, *, timeout: float = 300.0
     ) -> dict[str, str]:
-        """Run scripts/bootstrap-vps.sh inside a VPS and return its MIRACLE_ marks.
-
-        The whole script is handed to `sh -c` as one argv entry, so there is no
-        quoting trouble, and the action arrives as the first positional arg.
-        """
+        """Run scripts/bootstrap-vps.sh inside a VPS and return its MIRACLE_ marks."""
         script = load_bootstrap_script(self.settings.bootstrap_script)
         code, output = await self.exec(
             name,
+            node,
             ["/bin/sh", "-c", script, "miracle-bootstrap", action],
             timeout=timeout,
         )
@@ -357,20 +405,44 @@ class DockerManager:
             f"Last output:\n```{detail}```"
         )
 
-    async def install_tools(self, name: str, *, timeout: float = 420.0) -> dict[str, str]:
-        """Install sshx + tmate inside the VPS (idempotent, safe to repeat)."""
-        marks = await self.run_bootstrap(name, "install", timeout=timeout)
+    async def install_tools(self, name: str, node: str | None, *, timeout: float = 420.0) -> dict[str, str]:
+        """Install sshx inside the VPS (idempotent, safe to repeat)."""
+        marks = await self.run_bootstrap(name, node, "install", timeout=timeout)
         if marks.get("SSHX_ERROR") and not marks.get("SSHX_BIN"):
             raise VPSRuntimeError(f"sshx could not be installed: {marks['SSHX_ERROR']}")
         if not marks.get("SSHX_BIN") and marks.get("DONE") != "1":
             raise VPSRuntimeError(self._bootstrap_error(marks, "install"))
         return marks
 
-    async def start_sshx(self, name: str) -> str:
+    async def set_root_password(self, name: str, node: str | None, password: str) -> None:
+        """Set the root password and make sure sshd is running.
+
+        Retried because the first exec can land before systemd has finished
+        bringing the box up.
+        """
+        script = (
+            f"printf 'root:%s\\n' '{password}' | chpasswd && "
+            "(systemctl enable --now ssh >/dev/null 2>&1 || systemctl enable --now sshd >/dev/null 2>&1 || true) && "
+            "echo MIRACLE_PASS_OK"
+        )
+        last = ""
+        for attempt in (1, 2, 3):
+            try:
+                code, output = await self.exec(name, node, ["/bin/sh", "-c", script], timeout=90.0)
+            except VPSRuntimeError as exc:
+                last = str(exc)
+            else:
+                last = output.strip()
+                if code == 0 and "MIRACLE_PASS_OK" in last:
+                    return
+            await asyncio.sleep(5.0 * attempt)
+        log.warning("Could not confirm the root password for %s (%s)", name, last)
+
+    async def start_sshx(self, name: str, node: str | None) -> str:
         """Make sure sshx is installed, start it, and return its share link."""
         last_error = ""
         for attempt in (1, 2):
-            marks = await self.run_bootstrap(name, "sshx", timeout=240.0)
+            marks = await self.run_bootstrap(name, node, "sshx", timeout=240.0)
             url = marks.get("SSHX_URL") or ""
             match = SSHX_URL_RE.search(url)
             if match:
@@ -387,28 +459,10 @@ class DockerManager:
             "or check that this VPS can reach the internet."
         )
 
-    async def start_tmate(self, name: str) -> dict[str, str]:
-        """Start a tmate session and return its SSH / web connection strings."""
-        marks = await self.run_bootstrap(name, "tmate", timeout=240.0)
-        ssh_line = marks.get("TMATE_SSH") or ""
-        if not ssh_line:
-            raise VPSRuntimeError(
-                "tmate did not publish a session.\n"
-                f"```{truncate(marks.get('TMATE_ERROR') or 'unknown error', 700)}```"
-            )
-        web = marks.get("TMATE_WEB") or ""
-        if web and not web.startswith("http"):
-            web = "https://" + web
-        return {
-            "ssh": ssh_line,
-            "web": web,
-            "read_only": marks.get("TMATE_WEB_RO") or "",
-        }
-
-    async def stats(self, name: str) -> dict[str, Any] | None:
+    async def stats(self, name: str, node: str | None = None) -> dict[str, Any] | None:
         def _run() -> dict[str, Any] | None:
             try:
-                container = self.client.containers.get(name)
+                container = self.client(node).containers.get(name)
             except NotFound:
                 return None
             container.reload()

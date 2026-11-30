@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 import discord
 
 from core.docker_manager import VPSRuntimeError
+from core.distros import distro_label
 from core.store import VPS
 from core.utils import truncate, utcnow
 
@@ -125,7 +126,7 @@ def vps_manage_embed(vps: VPS, status: str, settings: "Settings") -> discord.Emb
     embed = discord.Embed(
         title=f"{icon} {vps.name}",
         description=(
-            f"**{word}** · {vps.brand_name} {vps.brand_version}\n"
+            f"**{word}** · {distro_label(vps.distro)}\n"
             f"{DIVIDER}\n"
             "-# Use the buttons below to control this VPS."
         ),
@@ -137,30 +138,25 @@ def vps_manage_embed(vps: VPS, status: str, settings: "Settings") -> discord.Emb
         value=f"**{_ram(vps)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB SSD",
         inline=True,
     )
+    embed.add_field(
+        name="🧩 Software",
+        value=f"**{distro_label(vps.distro)}**\nnode `{settings.node(vps.node).label}`",
+        inline=True,
+    )
     embed.add_field(name="🔄 Renewal", value=renewal_text(vps), inline=True)
-    embed.add_field(
-        name="🌐 Ports",
-        value=f"SSH `{vps.ssh_port}`\nnoVNC `{vps.novnc_port}`\nweb `{vps.web_port}`",
-        inline=True,
-    )
-    embed.add_field(
-        name="🧩 Stack",
-        value=f"`{vps.image}`\nvolume `{vps.volume}`",
-        inline=True,
-    )
+    embed.add_field(name="🌐 SSH port", value=f"`{vps.ssh_port}`", inline=True)
     embed.add_field(name="📅 Created", value=_timestamp(vps.created_dt()), inline=True)
     embed.add_field(
         name="🔐 Quick connect",
         value=f"```bash\nssh -p {vps.ssh_port} root@{settings.display_host}\n```",
         inline=False,
     )
-    links: list[str] = []
     if vps.sshx_url:
-        links.append(f"[sshx browser terminal]({vps.sshx_url})")
-    if vps.tmate_web:
-        links.append(f"[tmate shared session]({vps.tmate_web})")
-    if links:
-        embed.add_field(name="🔗 Live sessions", value="\n".join(links), inline=False)
+        embed.add_field(
+            name="🔗 Live session",
+            value=f"[sshx browser terminal]({vps.sshx_url})",
+            inline=False,
+        )
     return _brand(embed)
 
 
@@ -184,20 +180,14 @@ def credentials_embed(vps: VPS, settings: "Settings") -> discord.Embed:
         value=f"```yaml\nuser: root\npassword: {vps.root_pass}\n```",
         inline=False,
     )
-    embed.add_field(name="🌐 noVNC", value=f"`{settings.display_host}:{vps.novnc_port}`", inline=True)
-    embed.add_field(
-        name="🖼️ Web console",
-        value=f"`{settings.display_host}:{vps.web_port}`",
-        inline=True,
-    )
-    embed.add_field(name="🔑 VNC password", value=f"`{vps.vnc_pass}`", inline=True)
     embed.add_field(
         name="⚙️ Plan",
         value=f"{_ram(vps)} RAM • {vps.cores} vCPU • {vps.disk} GB disk",
         inline=False,
     )
-    if vps.tmate_ssh:
-        embed.add_field(name="🛰️ tmate", value=f"`{vps.tmate_ssh}`", inline=False)
+    embed.add_field(name="💿 Software", value=distro_label(vps.distro), inline=True)
+    embed.add_field(name="🛰️ Node", value=f"`{settings.node(vps.node).label}`", inline=True)
+    embed.add_field(name="🐧 systemd", value="enabled", inline=True)
     return _brand(embed)
 
 
@@ -215,24 +205,6 @@ def sshx_embed(vps: VPS, url: str) -> discord.Embed:
     return _brand(embed)
 
 
-def tmate_embed(vps: VPS, ssh_command: str, web_url: str = "", read_only: str = "") -> discord.Embed:
-    embed = discord.Embed(
-        title="🛰️ tmate SSH session ready",
-        description=(
-            f"Shared SSH session for `{vps.name}`.\n"
-            f"{DIVIDER}\n"
-            "-# Paste the ssh command in any terminal, no password needed."
-        ),
-        color=COLOR_OK,
-    )
-    embed.add_field(name="SSH command", value=f"```bash\n{ssh_command}\n```", inline=False)
-    if web_url:
-        embed.add_field(name="Browser", value=f"[Open tmate]({web_url})", inline=True)
-    if read_only:
-        embed.add_field(name="Read-only", value=f"[Watch live]({read_only})", inline=True)
-    return _brand(embed)
-
-
 def vps_ready_embed(vps: VPS, url: str | None) -> discord.Embed:
     embed = discord.Embed(
         title="✨ Your VPS is fully ready",
@@ -247,14 +219,53 @@ def vps_ready_embed(vps: VPS, url: str | None) -> discord.Embed:
         value=f"{_ram(vps)} RAM • {vps.cores} vCPU • {vps.disk} GB disk",
         inline=True,
     )
+    embed.add_field(name="💿 Software", value=distro_label(vps.distro), inline=True)
     embed.add_field(name="🔄 Renewal", value=renewal_text(vps), inline=True)
     if url:
         embed.add_field(name="🔗 Browser terminal", value=f"[Open sshx]({url})", inline=False)
     embed.add_field(
         name="Next steps",
-        value="`>manage` for the control panel • `>ssh` for credentials • `>tmate` for a shared SSH session",
+        value="`>manage` for the control panel • `>ssh` for credentials",
         inline=False,
     )
+    return _brand(embed)
+
+
+def create_prompt_embed(
+    member: discord.Member,
+    *,
+    node: str,
+    distro: str,
+    ram: int,
+    cores: int,
+    disk: int,
+    renew: bool,
+) -> discord.Embed:
+    """The live summary of the `>create` wizard."""
+    embed = discord.Embed(
+        title="🧩 New VPS",
+        description=(
+            f"Deploying for {member.mention}\n"
+            f"{DIVIDER}\n"
+            "Pick a **node**, then **software**, then set the specs."
+        ),
+        color=COLOR_BRAND,
+    )
+    embed.add_field(name="🛰️ Node", value=f"`{node}`", inline=True)
+    embed.add_field(name="💿 Software", value=f"**{distro_label(distro)}**", inline=True)
+    embed.add_field(
+        name="⚙️ Specs",
+        value=f"{ram // 1024 if ram % 1024 == 0 else ram}{' GB' if ram % 1024 == 0 else ' MB'} RAM\n"
+        f"{cores} vCPU\n{disk} GB disk",
+        inline=True,
+    )
+    embed.add_field(
+        name="🔄 Renewal",
+        value="auto-renew **on**" if renew else "auto-renew **off**",
+        inline=True,
+    )
+    embed.add_field(name="👤 Owner", value=member.mention, inline=True)
+    embed.add_field(name="⏳ First build", value="a new OS image takes a few minutes once", inline=True)
     return _brand(embed)
 
 
@@ -274,7 +285,7 @@ def _slug(name: str) -> str:
 
 
 class ManageView(discord.ui.View):
-    """The premium control panel: SSHX / SSH / TMATE / START / STOP / RESTART.
+    """The premium control panel: SSHX / SSH / START / STOP / RESTART.
 
     Custom ids are stable and the bot registers one view per stored VPS at
     startup, so the buttons keep working after a restart.
@@ -308,7 +319,7 @@ class ManageView(discord.ui.View):
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             return
-        status = await self.bot.docker.status(vps.name)
+        status = await self.bot.docker.status(vps.name, vps.node)
         embed = vps_manage_embed(vps, status, self.bot.settings)
         try:
             await interaction.message.edit(embed=embed, view=self)
@@ -340,7 +351,7 @@ class ManageView(discord.ui.View):
             await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
             return
         try:
-            url = await self.bot.docker.start_sshx(vps.name)
+            url = await self.bot.docker.start_sshx(vps.name, vps.node)
         except VPSRuntimeError as exc:
             await interaction.followup.send(embed=error_embed("sshx failed", str(exc)), ephemeral=True)
             return
@@ -388,44 +399,6 @@ class ManageView(discord.ui.View):
             note = "📬 Credentials sent to your DMs (you are staff, so this is allowed)."
         await interaction.followup.send(note, ephemeral=True)
 
-    # ----------------------------------------------------------------- TMATE
-    @discord.ui.button(label="TMATE", emoji="🛰️", style=discord.ButtonStyle.primary, row=0)
-    async def tmate_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        vps = self.bot.store.get(self.vps_name)
-        if vps is None:
-            await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
-            return
-        try:
-            session = await self.bot.docker.start_tmate(vps.name)
-        except VPSRuntimeError as exc:
-            await interaction.followup.send(embed=error_embed("tmate failed", str(exc)), ephemeral=True)
-            return
-        await self.bot.store.update(
-            vps.name, tmate_ssh=session.get("ssh"), tmate_web=session.get("web")
-        )
-        embed = tmate_embed(
-            vps, session.get("ssh", ""), session.get("web", ""), session.get("read_only", "")
-        )
-        if interaction.user.id == vps.owner_id:
-            if await self._dm(interaction.user, embed):
-                await interaction.followup.send("📬 tmate session sent to your DMs.", ephemeral=True)
-            else:
-                await interaction.followup.send(
-                    embed=error_embed(
-                        "DMs are closed",
-                        "Enable DMs from this server and press TMATE again.",
-                    ),
-                    ephemeral=True,
-                )
-            return
-        if await self._dm_owner(vps, embed):
-            await interaction.followup.send("📬 Session sent to the owner's DMs.", ephemeral=True)
-        else:
-            await interaction.followup.send(
-                "The owner has DMs closed, so the session could not be delivered.", ephemeral=True
-            )
-
     # -------------------------------------------------------------- lifecycle
     @discord.ui.button(label="START", emoji="▶️", style=discord.ButtonStyle.success, row=1)
     async def start_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -446,7 +419,7 @@ class ManageView(discord.ui.View):
             await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
             return
         try:
-            await getattr(self.bot.docker, action)(vps.name)
+            await getattr(self.bot.docker, action)(vps.name, vps.node)
         except VPSRuntimeError as exc:
             await interaction.followup.send(embed=error_embed(f"Could not {action}", str(exc)), ephemeral=True)
             return
@@ -520,6 +493,7 @@ __all__ = [
     "ManageView",
     "ConfirmView",
     "LinkView",
+    "create_prompt_embed",
     "credentials_embed",
     "delete_summary",
     "error_embed",
@@ -529,8 +503,6 @@ __all__ = [
     "progress_bar",
     "set_brand_icon",
     "sshx_embed",
-    "tmate_embed",
     "vps_manage_embed",
     "vps_ready_embed",
 ]
-

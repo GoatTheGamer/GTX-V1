@@ -70,7 +70,7 @@ class Renewals(commands.Cog):
                     continue
                 self._notified.add(key)
                 try:
-                    await self.bot.docker.stop(vps.name)
+                    await self.bot.docker.stop(vps.name, vps.node)
                 except VPSRuntimeError:
                     log.warning("Could not stop expired VPS %s", vps.name, exc_info=True)
                 await self._notify(
@@ -98,7 +98,7 @@ class Renewals(commands.Cog):
     # ----------------------------------------------------------- maintenance
     @tasks.loop(minutes=15)
     async def maintain_loop(self) -> None:
-        """Install sshx/tmate on any running VPS that is still missing them.
+        """Install sshx on any running VPS that is still missing it.
 
         This is what makes "sshx is not created after deployment" self-healing:
         the first attempt happens in the background right after `>create`, and
@@ -110,7 +110,7 @@ class Renewals(commands.Cog):
             created = vps.created_dt()
             if created is not None and (utcnow() - created) < timedelta(minutes=2):
                 continue
-            status = await self.bot.docker.status(vps.name)
+            status = await self.bot.docker.status(vps.name, vps.node)
             if status != "running":
                 continue
             log.info("Maintenance: provisioning tools for %s", vps.name)

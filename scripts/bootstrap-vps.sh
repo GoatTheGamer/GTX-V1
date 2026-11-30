@@ -2,18 +2,15 @@
 # ===========================================================================
 #  Miracle VM1 - in-VPS bootstrap
 #
-#  Installs and starts the two remote-access tools used by the Discord bot:
-#    * sshx  - browser terminal  (curl -sSf https://sshx.io/get | sh)
-#    * tmate - SSH relay session (ssh <token>@<region>.tmate.io)
+#  Installs and starts sshx, the browser terminal the Discord bot hands out.
 #
 #  It runs INSIDE a VPS container, as root, with a POSIX shell, and it always
 #  exits 0: results are reported as MIRACLE_KEY=value lines that the bot reads.
 #
 #  Usage (inside the container):
-#      sh bootstrap-vps.sh install    # install both tools, start nothing
+#      sh bootstrap-vps.sh install    # install sshx, start nothing
 #      sh bootstrap-vps.sh sshx       # make sure sshx is installed + running
-#      sh bootstrap-vps.sh tmate      # make sure tmate is installed + running
-#      sh bootstrap-vps.sh all        # install + start sshx + start tmate
+#      sh bootstrap-vps.sh all        # install + start
 #      sh bootstrap-vps.sh status     # human readable report
 #
 #  You can also run it from the Docker host:
@@ -23,11 +20,9 @@ set -u
 
 ACTION="${MIRACLE_ACTION:-${1:-all}}"
 SSHX_LOG="${SSHX_LOG:-/tmp/sshx.log}"
-TMATE_SOCK="${TMATE_SOCK:-/tmp/tmate.sock}"
-TMATE_LOG="${TMATE_LOG:-/tmp/tmate.log}"
 SSHX_INSTALL_URL="${SSHX_INSTALL_URL:-https://sshx.io/get}"
 SSHX_WAIT="${SSHX_WAIT:-45}"
-TMATE_WAIT="${TMATE_WAIT:-40}"
+BOOT_WAIT="${BOOT_WAIT:-90}"
 LOCAL_BIN="/usr/local/bin"
 
 PATH="$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
@@ -46,6 +41,28 @@ as_root() {
     else
         return 1
     fi
+}
+
+# ---------------------------------------------------------------------------
+# Wait for systemd so apt and services are actually usable during first boot.
+# ---------------------------------------------------------------------------
+wait_systemd() {
+    have systemctl || {
+        # No systemd in this image: wait for the package manager lock instead.
+        sleep 3
+        return 0
+    }
+    i=0
+    while [ "$i" -lt "$BOOT_WAIT" ]; do
+        state=$(systemctl is-system-running 2>/dev/null || true)
+        case "$state" in
+            running | degraded) return 0 ;;
+        esac
+        i=$((i + 1))
+        sleep 2
+    done
+    note "systemd did not report ready within ${BOOT_WAIT}s, continuing anyway"
+    return 0
 }
 
 # ---------------------------------------------------------------------------
@@ -136,8 +153,8 @@ install_sshx() {
 
     bin=$(find_sshx || true)
 
-    # 2) If the installer did not work (no /usr/bin/sh quirks, blocked host,
-    #    arch detection failure), grab the static release tarball directly.
+    # 2) If the installer did not work (blocked host, arch detection failure),
+    #    grab the static release tarball directly.
     if [ -z "${bin:-}" ]; then
         asset=$(sshx_asset)
         if [ -n "$asset" ]; then
@@ -219,64 +236,6 @@ start_sshx() {
 }
 
 # ---------------------------------------------------------------------------
-# tmate
-# ---------------------------------------------------------------------------
-install_tmate() {
-    if have tmate; then
-        mark TMATE_BIN "$(command -v tmate)"
-        return 0
-    fi
-    note "installing tmate"
-    pkg_install ca-certificates tmate
-    if have tmate; then
-        mark TMATE_BIN "$(command -v tmate)"
-        return 0
-    fi
-    mark TMATE_ERROR "tmate is not available for this image (no package for it)"
-    return 1
-}
-
-start_tmate() {
-    if ! install_tmate; then
-        return 1
-    fi
-
-    if [ -S "$TMATE_SOCK" ]; then
-        tmate -S "$TMATE_SOCK" kill-server >/dev/null 2>&1 || true
-    fi
-    rm -f "$TMATE_SOCK"
-    : >"$TMATE_LOG"
-
-    if ! tmate -S "$TMATE_SOCK" new-session -d >>"$TMATE_LOG" 2>&1; then
-        mark TMATE_ERROR "tmate could not start: $(tail -c 300 "$TMATE_LOG" 2>/dev/null | tr '\n' ' ')"
-        return 1
-    fi
-
-    i=0
-    while [ "$i" -lt "$TMATE_WAIT" ]; do
-        ready=$(tmate -S "$TMATE_SOCK" display -p '#{tmate_ready}' 2>/dev/null || true)
-        [ "$ready" = "1" ] && break
-        i=$((i + 1))
-        sleep 1
-    done
-
-    ssh_line=$(tmate -S "$TMATE_SOCK" display -p '#{tmate_ssh}' 2>/dev/null || true)
-    web_line=$(tmate -S "$TMATE_SOCK" display -p '#{tmate_web}' 2>/dev/null || true)
-    ro_line=$(tmate -S "$TMATE_SOCK" display -p '#{tmate_web_ro}' 2>/dev/null || true)
-
-    if [ -z "$ssh_line" ]; then
-        mark TMATE_ERROR "tmate did not publish a session: $(tail -c 300 "$TMATE_LOG" 2>/dev/null | tr '\n' ' ')"
-        return 1
-    fi
-
-    mark TMATE_SSH "$ssh_line"
-    mark TMATE_WEB "$web_line"
-    mark TMATE_WEB_RO "$ro_line"
-    note "tmate session ready"
-    return 0
-}
-
-# ---------------------------------------------------------------------------
 status() {
     bin=$(find_sshx || true)
     if [ -n "${bin:-}" ]; then
@@ -291,42 +250,26 @@ status() {
     else
         mark SSHX_BIN ""
     fi
-
-    if have tmate; then
-        mark TMATE_BIN "$(command -v tmate)"
-        if [ -S "$TMATE_SOCK" ]; then
-            mark TMATE_RUNNING "1"
-            mark TMATE_SSH "$(tmate -S "$TMATE_SOCK" display -p '#{tmate_ssh}' 2>/dev/null || true)"
-        else
-            mark TMATE_RUNNING "0"
-        fi
-    else
-        mark TMATE_BIN ""
-    fi
     return 0
 }
 
 # ---------------------------------------------------------------------------
 case "$ACTION" in
     install)
+        wait_systemd
         install_sshx || true
-        install_tmate || true
         ;;
     sshx)
         start_sshx || true
         ;;
-    tmate)
-        start_tmate || true
-        ;;
     all)
         start_sshx || true
-        start_tmate || true
         ;;
     status)
         status
         ;;
     *)
-        note "unknown action '$ACTION' (use install, sshx, tmate, all or status)"
+        note "unknown action '$ACTION' (use install, sshx, all or status)"
         mark ERROR "unknown action"
         ;;
 esac

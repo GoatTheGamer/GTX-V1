@@ -11,8 +11,9 @@ from discord.ext import commands
 
 from core.checks import is_staff
 from core.docker_manager import VPSRuntimeError
+from core.distros import distro_label
 from core.ui import ConfirmView, delete_summary, error_embed, info_embed, ok_embed
-from core.utils import human_bytes, human_delta, iso, parse_bool, truncate, utcnow
+from core.utils import human_delta, iso, parse_bool, truncate, utcnow
 
 log = logging.getLogger("miracle.admin")
 
@@ -151,7 +152,7 @@ class Admin(commands.Cog):
         failed: list[str] = []
         for vps in vps_list:
             try:
-                await self.bot.docker.remove(vps.name, volume=vps.volume)
+                await self.bot.docker.remove(vps.name, vps.node, volume=vps.volume or None)
             except VPSRuntimeError as exc:
                 failed.append(f"`{vps.name}`: {exc}")
                 continue
@@ -225,13 +226,14 @@ class Admin(commands.Cog):
 
         lines: list[str] = []
         for vps in sorted(vps_list, key=lambda item: item.created_at):
-            status = await self.bot.docker.status(vps.name)
+            status = await self.bot.docker.status(vps.name, vps.node)
             icon = "🟢" if status == "running" else "🔴" if status in {"exited", "dead"} else "⚪"
             renew = "auto-renew" if vps.renew else "expires " + (
                 f"<t:{int(vps.expires_dt().timestamp())}:R>" if vps.expires_dt() else "unknown"
             )
             lines.append(
-                f"{icon} `{vps.name}` — <@{vps.owner_id}> • {vps.ram} MB / {vps.cores} vCPU / {vps.disk} GB • {renew}"
+                f"{icon} `{vps.name}` — <@{vps.owner_id}> • {distro_label(vps.distro)} • "
+                f"{vps.ram} MB / {vps.cores} vCPU / {vps.disk} GB • {renew}"
             )
         embed = info_embed(f"🖥️ {len(vps_list)} VPS deployed", truncate("\n".join(lines), 3900))
         await ctx.reply(embed=embed, mention_author=False)
@@ -247,10 +249,10 @@ class Admin(commands.Cog):
             await ctx.reply(embed=error_embed("Docker unavailable", str(exc)), mention_author=False)
             return
         vps_list = self.bot.store.all()
-        embed = info_embed("📊 Host & bot stats")
+        embed = info_embed("📊 Engine stats", "Only what the bot manages — host hardware stays private.")
         embed.add_field(
             name="Docker engine",
-            value=f"v{info['version']}\n{info['driver']} storage",
+            value=f"v{info['version']}",
             inline=True,
         )
         embed.add_field(
@@ -259,17 +261,11 @@ class Admin(commands.Cog):
             inline=True,
         )
         embed.add_field(name="Images", value=str(info["images"]), inline=True)
-        embed.add_field(name="Host CPUs", value=str(info["cpus"]), inline=True)
-        embed.add_field(name="Host RAM", value=human_bytes(info["mem_total"]), inline=True)
         embed.add_field(
             name="Bot uptime", value=human_delta(discord.utils.utcnow() - self.bot.started_at), inline=True
         )
-        embed.add_field(
-            name="Managed VPS",
-            value=f"{len(vps_list)} deployed • {sum(v.ram for v in vps_list)} MB RAM committed",
-            inline=False,
-        )
-        embed.add_field(name="Host OS", value=truncate(info["engine_os"], 200), inline=False)
+        embed.add_field(name="Managed VPS", value=str(len(vps_list)), inline=True)
+        embed.add_field(name="Nodes", value=str(len(self.bot.settings.nodes)), inline=True)
         await ctx.reply(embed=embed, mention_author=False)
 
 
