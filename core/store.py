@@ -42,6 +42,9 @@ class VPS:
     created_at: str
     expires_at: str | None = None
     sshx_url: str | None = None
+    tmate_ssh: str | None = None
+    tmate_web: str | None = None
+    tools_ready: bool = False
     brand_name: str = "Debian"
     brand_version: str = "13"
     last_state: str = "unknown"

@@ -18,8 +18,10 @@ RUN pip install -r requirements.txt
 COPY bot.py ./
 COPY core ./core
 COPY cogs ./cogs
+# scripts/bootstrap-vps.sh is streamed into each VPS to install sshx + tmate.
+COPY scripts ./scripts
 
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chmod +x /app/scripts/*.sh
 
 # No systemd, no supervisord: the bot is PID 1 under tini and Docker keeps it
 # alive with the restart policy.

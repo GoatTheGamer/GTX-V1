@@ -76,6 +76,8 @@ class Settings:
     web_port_base: int
     port_span: int
     guild_id: int | None
+    tools_auto_install: bool
+    bootstrap_script: str | None
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -119,6 +121,8 @@ class Settings:
             web_port_base=_env_int("WEB_PORT_BASE", 40000),
             port_span=_env_int("PORT_SPAN", 1000),
             guild_id=_env_optional_int("GUILD_ID"),
+            tools_auto_install=_env_bool("TOOLS_AUTO_INSTALL", True),
+            bootstrap_script=_env("BOOTSTRAP_SCRIPT", "") or None,
         )
 
     @property

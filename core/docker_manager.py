@@ -11,6 +11,7 @@ import asyncio
 import logging
 import re
 import socket
+from pathlib import Path
 from typing import Any
 
 import docker
@@ -23,25 +24,35 @@ from core.utils import truncate
 
 log = logging.getLogger("miracle.docker")
 
-SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+")
+# sshx publishes links without the scheme (sshx.io/s/xxxx#token), so the bot
+# accepts both shapes and always stores a full https URL.
+SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
 
-# Runs inside the VPS container.  sshx is installed on demand and started in the
-# background so its link can be read back from /tmp/sshx.log.
-SSHX_SCRIPT = r"""
-set -u
-pkill -f 'sshx' >/dev/null 2>&1 || true
-: > /tmp/sshx.log
-if command -v curl >/dev/null 2>&1; then
-    FETCH='curl -sSfL https://sshx.io/get'
-elif command -v wget >/dev/null 2>&1; then
-    FETCH='wget -qO- https://sshx.io/get'
-else
-    echo 'sshx: this VPS has neither curl nor wget installed' >&2
-    exit 127
-fi
-nohup sh -c "$FETCH | sh -s run" >>/tmp/sshx.log 2>&1 &
-echo started
-"""
+MARK_RE = re.compile(r"^MIRACLE_([A-Z0-9_]+)=(.*)$", re.MULTILINE)
+BOOTSTRAP_RELPATH = Path("scripts") / "bootstrap-vps.sh"
+_SCRIPT_CACHE: str | None = None
+
+
+def load_bootstrap_script(override: str | None = None) -> str:
+    """Read scripts/bootstrap-vps.sh (the in-VPS installer).
+
+    The script lives in the image next to bot.py, so the bot and the host-side
+    `scripts/fix.sh` always run exactly the same code.
+    """
+    global _SCRIPT_CACHE
+    if _SCRIPT_CACHE is not None and not override:
+        return _SCRIPT_CACHE
+    path = Path(override).expanduser() if override else Path(__file__).resolve().parent.parent / BOOTSTRAP_RELPATH
+    try:
+        text = path.read_text("utf-8")
+    except OSError as exc:
+        raise VPSRuntimeError(
+            f"Cannot read the VPS bootstrap script at `{path}`: {exc}. "
+            "Rebuild the bot image (docker compose up -d --build) so scripts/ is included."
+        ) from exc
+    if not override:
+        _SCRIPT_CACHE = text
+    return text
 
 
 class VPSRuntimeError(RuntimeError):
@@ -317,31 +328,82 @@ class DockerManager:
         except DockerException as exc:
             raise VPSRuntimeError(f"Docker error while running the command: {exc}") from exc
 
-    async def start_sshx(self, name: str) -> str:
-        """Start sshx inside the VPS and return its share link."""
-        code, output = await self.exec(name, ["/bin/sh", "-c", SSHX_SCRIPT], timeout=30)
-        if code != 0:
-            raise VPSRuntimeError(
-                "sshx could not be started inside the VPS: " + truncate(output or "unknown error", 500)
-            )
+    # ------------------------------------------------------------- bootstrap
+    async def run_bootstrap(
+        self, name: str, action: str, *, timeout: float = 300.0
+    ) -> dict[str, str]:
+        """Run scripts/bootstrap-vps.sh inside a VPS and return its MIRACLE_ marks.
 
-        log_text = ""
-        for _ in range(30):
-            await asyncio.sleep(1.0)
-            _, log_text = await self.exec(
-                name, ["/bin/sh", "-c", "cat /tmp/sshx.log 2>/dev/null || true"], timeout=15
-            )
-            match = SSHX_URL_RE.search(log_text)
+        The whole script is handed to `sh -c` as one argv entry, so there is no
+        quoting trouble, and the action arrives as the first positional arg.
+        """
+        script = load_bootstrap_script(self.settings.bootstrap_script)
+        code, output = await self.exec(
+            name,
+            ["/bin/sh", "-c", script, "miracle-bootstrap", action],
+            timeout=timeout,
+        )
+        marks = {key: value.strip() for key, value in MARK_RE.findall(output or "")}
+        marks.setdefault("_exit", str(code))
+        marks["_output"] = output or ""
+        return marks
+
+    @staticmethod
+    def _bootstrap_error(marks: dict[str, str], action: str) -> str:
+        raw = (marks.get("_output") or "").strip()
+        detail = truncate(raw, 500) if raw else "no output"
+        return (
+            f"The {action} helper could not run inside the VPS (exit {marks.get('_exit', '?')}). "
+            f"Last output:\n```{detail}```"
+        )
+
+    async def install_tools(self, name: str, *, timeout: float = 420.0) -> dict[str, str]:
+        """Install sshx + tmate inside the VPS (idempotent, safe to repeat)."""
+        marks = await self.run_bootstrap(name, "install", timeout=timeout)
+        if marks.get("SSHX_ERROR") and not marks.get("SSHX_BIN"):
+            raise VPSRuntimeError(f"sshx could not be installed: {marks['SSHX_ERROR']}")
+        if not marks.get("SSHX_BIN") and marks.get("DONE") != "1":
+            raise VPSRuntimeError(self._bootstrap_error(marks, "install"))
+        return marks
+
+    async def start_sshx(self, name: str) -> str:
+        """Make sure sshx is installed, start it, and return its share link."""
+        last_error = ""
+        for attempt in (1, 2):
+            marks = await self.run_bootstrap(name, "sshx", timeout=240.0)
+            url = marks.get("SSHX_URL") or ""
+            match = SSHX_URL_RE.search(url)
             if match:
                 return match.group(0)
-            lowered = log_text.lower()
-            if "command not found" in lowered or "neither curl nor wget" in lowered:
-                break
+            last_error = marks.get("SSHX_ERROR") or "sshx did not publish a link"
+            if attempt == 1:
+                log.warning("sshx attempt %s failed for %s (%s), retrying", attempt, name, last_error)
+                await asyncio.sleep(3.0)
 
         raise VPSRuntimeError(
-            "sshx did not publish a link. Last output from inside the VPS:\n"
-            f"```{truncate(log_text or output, 600)}```"
+            "sshx did not publish a link.\n"
+            f"```{truncate(last_error, 700)}```\n"
+            "Run `./scripts/fix.sh --live` on the Docker host to install it by hand, "
+            "or check that this VPS can reach the internet."
         )
+
+    async def start_tmate(self, name: str) -> dict[str, str]:
+        """Start a tmate session and return its SSH / web connection strings."""
+        marks = await self.run_bootstrap(name, "tmate", timeout=240.0)
+        ssh_line = marks.get("TMATE_SSH") or ""
+        if not ssh_line:
+            raise VPSRuntimeError(
+                "tmate did not publish a session.\n"
+                f"```{truncate(marks.get('TMATE_ERROR') or 'unknown error', 700)}```"
+            )
+        web = marks.get("TMATE_WEB") or ""
+        if web and not web.startswith("http"):
+            web = "https://" + web
+        return {
+            "ssh": ssh_line,
+            "web": web,
+            "read_only": marks.get("TMATE_WEB_RO") or "",
+        }
 
     async def stats(self, name: str) -> dict[str, Any] | None:
         def _run() -> dict[str, Any] | None:

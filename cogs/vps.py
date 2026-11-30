@@ -1,7 +1,8 @@
-"""VPS lifecycle commands: create, manage, ssh, sshx, start, stop, restart."""
+"""VPS lifecycle commands: create, reinstall, manage, ssh, sshx, tmate, power."""
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import secrets
 import string
@@ -14,16 +15,21 @@ from discord.ext import commands
 from core.checks import is_staff
 from core.config import Settings
 from core.docker_manager import VPSRuntimeError
+from core.provisioning import provision_vps
 from core.store import Store, VPS
 from core.ui import (
+    ConfirmView,
     ManageView,
     credentials_embed,
     error_embed,
+    info_embed,
     ok_embed,
+    plan_line,
     sshx_embed,
+    tmate_embed,
     vps_manage_embed,
 )
-from core.utils import iso, parse_bool, slugify, utcnow
+from core.utils import iso, parse_bool, slugify, truncate, utcnow
 
 log = logging.getLogger("miracle.vps")
 
@@ -59,8 +65,15 @@ class VPSCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._tasks: set[asyncio.Task] = set()
 
     # ---------------------------------------------------------------- helpers
+    def spawn(self, coro) -> None:
+        """Run provisioning in the background and keep a reference to it."""
+        task = asyncio.create_task(coro)
+        self._tasks.add(task)
+        task.add_done_callback(self._tasks.discard)
+
     async def _resolve_vps(self, ctx: commands.Context, member: Optional[discord.Member]) -> VPS | None:
         target = member or ctx.author
         if member is not None and member.id != ctx.author.id and not self.bot.is_staff(ctx.author):
@@ -101,6 +114,53 @@ class VPSCog(commands.Cog):
             )
             return False
 
+    def _new_vps(
+        self,
+        *,
+        name: str,
+        member: discord.Member,
+        ram: int,
+        cores: int,
+        disk: int,
+        renew: bool,
+    ) -> VPS:
+        settings = self.bot.settings
+        created_at = utcnow()
+        return VPS(
+            name=name,
+            owner_id=member.id,
+            ram=ram,
+            cores=cores,
+            disk=disk,
+            renew=renew,
+            root_pass=random_password(20),
+            vnc_pass=random_password(8),
+            ssh_port=0,
+            novnc_port=0,
+            web_port=0,
+            image=settings.image,
+            volume=f"{name}-data",
+            created_at=iso(created_at),
+            expires_at=iso(created_at + timedelta(days=settings.vps_ttl_days)),
+            brand_name=settings.brand_name,
+            brand_version=settings.brand_version,
+        )
+
+    async def _boot(self, vps: VPS) -> tuple[bool, str]:
+        """Allocate ports + create the container. Returns (ok, error)."""
+        try:
+            vps.ssh_port, vps.novnc_port, vps.web_port = await self.bot.docker.allocate_ports()
+            await self.bot.docker.create(vps)
+        except VPSRuntimeError as exc:
+            await self._cleanup_failed(vps.name, vps.volume)
+            return False, str(exc)
+        except Exception:
+            await self._cleanup_failed(vps.name, vps.volume)
+            log.exception("Unexpected failure while creating %s", vps.name)
+            return False, "Unexpected error. Check the bot logs."
+        await self.bot.store.add(vps)
+        return True, ""
+
     # ---------------------------------------------------------------- create
     @commands.command(
         name="create",
@@ -140,55 +200,28 @@ class VPSCog(commands.Cog):
             await ctx.reply(
                 embed=error_embed(
                     "Already deployed",
-                    f"{member.mention} already owns `{existing.name}`. "
-                    f"Use `{ctx.prefix}delete vps {member.mention}` first.",
+                    f"{member.mention} already owns `{existing.name}`.\n"
+                    f"Use `{ctx.prefix}reinstall {member.mention}` to wipe and rebuild it, "
+                    f"or `{ctx.prefix}delete vps {member.mention}` first.",
                 ),
                 mention_author=False,
             )
             return
 
-        container_name = build_container_name(member, self.bot.store)
-        volume = f"{container_name}-data"
-        created_at = utcnow()
-        expires_at = created_at + timedelta(days=settings.vps_ttl_days)
-
-        vps = VPS(
-            name=container_name,
-            owner_id=member.id,
+        vps = self._new_vps(
+            name=build_container_name(member, self.bot.store),
+            member=member,
             ram=ram,
             cores=cores,
             disk=disk,
             renew=auto_renew,
-            root_pass=random_password(20),
-            vnc_pass=random_password(8),
-            ssh_port=0,
-            novnc_port=0,
-            web_port=0,
-            image=settings.image,
-            volume=volume,
-            created_at=iso(created_at),
-            expires_at=iso(expires_at),
-            brand_name=settings.brand_name,
-            brand_version=settings.brand_version,
         )
 
         async with ctx.typing():
-            try:
-                vps.ssh_port, vps.novnc_port, vps.web_port = await self.bot.docker.allocate_ports()
-                await self.bot.docker.create(vps)
-            except VPSRuntimeError as exc:
-                await self._cleanup_failed(container_name, volume)
-                await ctx.reply(embed=error_embed("Deployment failed", str(exc)), mention_author=False)
-                return
-            except Exception:
-                await self._cleanup_failed(container_name, volume)
-                log.exception("Unexpected failure while creating %s", container_name)
-                await ctx.reply(
-                    embed=error_embed("Deployment failed", "Unexpected error. Check the bot logs."),
-                    mention_author=False,
-                )
-                return
-            await self.bot.store.add(vps)
+            ok, error = await self._boot(vps)
+        if not ok:
+            await ctx.reply(embed=error_embed("Deployment failed", error), mention_author=False)
+            return
 
         dm_note = f"Credentials were sent to {member.mention}'s DMs."
         try:
@@ -200,23 +233,114 @@ class VPSCog(commands.Cog):
             )
 
         embed = ok_embed("✅ VPS deployed", f"`{vps.name}` is booting for {member.mention}.")
-        embed.add_field(name="Owner", value=member.mention, inline=True)
+        embed.add_field(name="👤 Owner", value=member.mention, inline=True)
+        embed.add_field(name="⚙️ Plan", value=plan_line(vps), inline=True)
         embed.add_field(
-            name="Resources", value=f"**{ram}** MB • **{cores}** vCPU • **{disk}** GB", inline=True
-        )
-        embed.add_field(
-            name="Renewal",
-            value="Auto-renew **enabled**" if auto_renew else f"Expires <t:{int(expires_at.timestamp())}:R>",
+            name="🔄 Renewal",
+            value="Auto-renew **enabled**" if auto_renew else f"Expires {_when(vps)}",
             inline=True,
         )
         embed.add_field(
-            name="Ports",
-            value=f"SSH `{vps.ssh_port}` • noVNC `{vps.novnc_port}` • web `{vps.web_port}`",
+            name="🌐 Ports",
+            value=f"SSH `{vps.ssh_port}`\nnoVNC `{vps.novnc_port}`\nweb `{vps.web_port}`",
             inline=True,
         )
-        embed.add_field(name="Boot time", value="~30 seconds before SSH answers", inline=True)
+        embed.add_field(name="⏳ Booting", value="~30 seconds", inline=True)
+        embed.add_field(
+            name="🛠️ Tools",
+            value="sshx + tmate installing in the background",
+            inline=True,
+        )
         embed.set_footer(text=dm_note)
         await ctx.reply(embed=embed, view=ManageView(self.bot, vps.name), mention_author=False)
+
+        if settings.tools_auto_install:
+            self.spawn(provision_vps(self.bot, vps, start_sshx=True, notify=True))
+
+    # ------------------------------------------------------------- reinstall
+    @commands.command(name="reinstall", aliases=["rebuild", "reset"])
+    @commands.guild_only()
+    @is_staff()
+    @commands.cooldown(2, 120, commands.BucketType.user)
+    async def reinstall(self, ctx: commands.Context, member: discord.Member) -> None:
+        """Wipe a VPS and give the same member a brand new one."""
+        vps = self.bot.store.vps_for(member.id)
+        if vps is None:
+            await ctx.reply(
+                embed=error_embed("No VPS found", f"{member.mention} doesn't own a VPS."),
+                mention_author=False,
+            )
+            return
+
+        confirm = ConfirmView(ctx.author.id, confirm_label="Reinstall")
+        embed = error_embed(
+            "♻️ Reinstall this VPS?",
+            f"`{vps.name}` will be deleted **with all of its data** and rebuilt from scratch "
+            "with new passwords and new ports.\n\n"
+            f"**Owner:** {member.mention}\n"
+            f"**Plan:** {plan_line(vps)}\n"
+            f"**Renewal:** {'auto-renew on' if vps.renew else 'auto-renew off'}\n\n"
+            "This cannot be undone.",
+        )
+        message = await ctx.reply(embed=embed, view=confirm, mention_author=False)
+        await confirm.wait()
+        if not confirm.value:
+            await message.edit(embed=info_embed("Reinstall cancelled"), view=None)
+            return
+
+        await message.edit(embed=info_embed("♻️ Reinstalling", f"Rebuilding `{vps.name}`…"), view=None)
+
+        try:
+            await self.bot.docker.remove(vps.name, volume=vps.volume)
+        except VPSRuntimeError as exc:
+            await message.edit(embed=error_embed("Reinstall failed", str(exc)), view=None)
+            return
+
+        fresh = self._new_vps(
+            name=vps.name,
+            member=member,
+            ram=vps.ram,
+            cores=vps.cores,
+            disk=vps.disk,
+            renew=vps.renew,
+        )
+        async with ctx.typing():
+            ok, error = await self._boot(fresh)
+        if not ok:
+            await message.edit(
+                embed=error_embed("Reinstall failed", f"{error}\nThe old VPS is already gone."),
+                view=None,
+            )
+            return
+
+        dm_ok = True
+        try:
+            await member.send(
+                embed=info_embed("♻️ Your VPS was reinstalled", f"`{fresh.name}` is fresh and booting.")
+            )
+            await member.send(embed=credentials_embed(fresh, self.bot.settings))
+        except discord.Forbidden:
+            dm_ok = False
+
+        embed = ok_embed(
+            "♻️ Reinstall finished",
+            f"`{fresh.name}` was rebuilt for {member.mention} with new ports and passwords.",
+        )
+        embed.add_field(name="⚙️ Plan", value=plan_line(fresh), inline=True)
+        embed.add_field(
+            name="🌐 Ports",
+            value=f"SSH `{fresh.ssh_port}` • noVNC `{fresh.novnc_port}` • web `{fresh.web_port}`",
+            inline=True,
+        )
+        embed.add_field(
+            name="📬 Credentials",
+            value="sent by DM" if dm_ok else "could not be delivered (DMs closed)",
+            inline=True,
+        )
+        await message.edit(embed=embed, view=ManageView(self.bot, fresh.name))
+
+        if self.bot.settings.tools_auto_install:
+            self.spawn(provision_vps(self.bot, fresh, start_sshx=True, notify=True))
 
     # ---------------------------------------------------------------- manage
     @commands.command(name="manage", aliases=["panel", "control"])
@@ -227,7 +351,6 @@ class VPSCog(commands.Cog):
             return
         status = await self.bot.docker.status(vps.name)
         embed = vps_manage_embed(vps, status, self.bot.settings)
-        embed.description = (embed.description or "") + "\nUse the buttons below to control this VPS."
         await ctx.reply(embed=embed, view=ManageView(self.bot, vps.name), mention_author=False)
 
     @commands.command(name="myvps", aliases=["mine", "vpsinfo"])
@@ -264,7 +387,7 @@ class VPSCog(commands.Cog):
 
     @commands.command(name="sshx", aliases=["share", "terminal"])
     @commands.guild_only()
-    @commands.cooldown(2, 60, commands.BucketType.user)
+    @commands.cooldown(2, 45, commands.BucketType.user)
     async def sshx(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
@@ -276,12 +399,62 @@ class VPSCog(commands.Cog):
             except VPSRuntimeError as exc:
                 await ctx.reply(embed=error_embed("sshx failed", str(exc)), mention_author=False)
                 return
-            await self.bot.store.update(vps.name, sshx_url=url)
+            await self.bot.store.update(vps.name, sshx_url=url, tools_ready=True)
         if await self._dm(ctx, target, sshx_embed(vps, url)):
             await ctx.reply(
                 embed=ok_embed("🔗 sshx ready", f"The browser terminal link was sent to {target.mention}'s DMs."),
                 mention_author=False,
             )
+
+    @commands.command(name="tmate", aliases=["shared", "session"])
+    @commands.guild_only()
+    @commands.cooldown(2, 45, commands.BucketType.user)
+    async def tmate(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Start a shared SSH session (tmate) and DM the connection details."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        target = member or ctx.author
+        async with ctx.typing():
+            try:
+                session = await self.bot.docker.start_tmate(vps.name)
+            except VPSRuntimeError as exc:
+                await ctx.reply(embed=error_embed("tmate failed", str(exc)), mention_author=False)
+                return
+            await self.bot.store.update(
+                vps.name, tmate_ssh=session.get("ssh"), tmate_web=session.get("web")
+            )
+        embed = tmate_embed(
+            vps, session.get("ssh", ""), session.get("web", ""), session.get("read_only", "")
+        )
+        if await self._dm(ctx, target, embed):
+            await ctx.reply(
+                embed=ok_embed("🛰️ tmate ready", f"The session details were sent to {target.mention}'s DMs."),
+                mention_author=False,
+            )
+
+    @commands.command(name="repair", aliases=["fix", "fixsshx", "reinstalltools"])
+    @commands.guild_only()
+    @is_staff()
+    @commands.cooldown(2, 60, commands.BucketType.user)
+    async def repair(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Reinstall sshx + tmate inside a VPS (the fix for 'sshx not creating')."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        async with ctx.typing():
+            result = await provision_vps(self.bot, vps, start_sshx=True, notify=False)
+        if result.installed and not result.errors:
+            embed = ok_embed(
+                "🛠️ Tools repaired",
+                f"sshx and tmate were reinstalled inside `{vps.name}`.",
+            )
+            if result.sshx_url:
+                embed.add_field(name="sshx link", value=f"[open]({result.sshx_url})", inline=False)
+        else:
+            lines = result.errors or ["the installer produced no result"]
+            embed = error_embed("Repair did not finish", truncate("\n".join(lines), 1500))
+        await ctx.reply(embed=embed, mention_author=False)
 
     # -------------------------------------------------------------- lifecycle
     async def _lifecycle(self, ctx: commands.Context, member: Optional[discord.Member], action: str) -> None:
@@ -317,6 +490,13 @@ class VPSCog(commands.Cog):
     @commands.guild_only()
     async def restart(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
         await self._lifecycle(ctx, member, "restart")
+
+
+def _when(vps: VPS) -> str:
+    expires = vps.expires_dt()
+    if expires is None:
+        return "unknown"
+    return f"<t:{int(expires.timestamp())}:R>"
 
 
 async def setup(bot: commands.Bot) -> None:

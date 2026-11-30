@@ -16,7 +16,7 @@ from discord.ext import commands
 from core.config import Settings
 from core.docker_manager import DockerManager, VPSRuntimeError
 from core.store import Store, VPS
-from core.ui import error_embed
+from core.ui import ManageView, error_embed, set_brand_icon
 from core.utils import utcnow
 
 log = logging.getLogger("miracle")
@@ -56,9 +56,22 @@ class MiracleVM(commands.Bot):
             await self.load_extension(extension)
         log.info("Loaded %d extension(s)", len(EXTENSIONS))
 
+        # Persistent panels: one registered view per stored VPS, so the buttons
+        # keep working after a restart instead of failing with "session expired".
+        restored = 0
+        for vps in self.store.all():
+            try:
+                self.add_view(ManageView(self, vps.name))
+                restored += 1
+            except ValueError:
+                log.warning("Could not restore the panel for %s", vps.name)
+        log.info("Restored %d control panel(s)", restored)
+
     async def on_ready(self) -> None:
         user = self.user
         log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
+        if user is not None:
+            set_brand_icon(user.display_avatar.url)
         try:
             await self.change_presence(
                 activity=discord.Activity(type=discord.ActivityType.watching, name="the VPS fleet")
