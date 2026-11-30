@@ -1,0 +1,101 @@
+"""Background renewal and expiry handling."""
+
+from __future__ import annotations
+
+import logging
+from datetime import timedelta
+
+import discord
+from discord.ext import commands, tasks
+
+from core.docker_manager import VPSRuntimeError
+from core.store import VPS
+from core.ui import error_embed, info_embed
+from core.utils import iso, utcnow
+
+log = logging.getLogger("miracle.tasks")
+
+
+class Renewals(commands.Cog):
+    """Keeps expiry dates honest without any external scheduler."""
+
+    def __init__(self, bot: commands.Bot) -> None:
+        self.bot = bot
+        self._notified: set[tuple[str, str]] = set()
+        self.renew_loop.start()
+
+    def cog_unload(self) -> None:
+        self.renew_loop.cancel()
+
+    @tasks.loop(minutes=30)
+    async def renew_loop(self) -> None:
+        await self._tick()
+
+    @renew_loop.before_loop
+    async def _wait_until_ready(self) -> None:
+        await self.bot.wait_until_ready()
+
+    @renew_loop.error
+    async def _on_error(self, error: Exception) -> None:
+        log.error("Renewal loop crashed: %s", error, exc_info=error)
+
+    async def _tick(self) -> None:
+        settings = self.bot.settings
+        ttl_days = settings.vps_ttl_days
+        now = utcnow()
+
+        for vps in self.bot.store.all():
+            expires = vps.expires_dt()
+            if expires is None:
+                await self.bot.store.update(vps.name, expires_at=iso(now + timedelta(days=ttl_days)))
+                continue
+
+            if vps.renew:
+                if expires < now + timedelta(days=max(1, ttl_days // 2)):
+                    await self.bot.store.update(
+                        vps.name, expires_at=iso(now + timedelta(days=ttl_days))
+                    )
+                continue
+
+            remaining = expires - now
+            if remaining.total_seconds() <= 0:
+                key = (vps.name, "expired")
+                if key in self._notified:
+                    continue
+                self._notified.add(key)
+                try:
+                    await self.bot.docker.stop(vps.name)
+                except VPSRuntimeError:
+                    log.warning("Could not stop expired VPS %s", vps.name, exc_info=True)
+                await self._notify(
+                    vps,
+                    error_embed(
+                        "Your VPS expired",
+                        f"`{vps.name}` reached its expiry date and was stopped. "
+                        "The disk is kept. Ask staff to run the renew command to bring it back.",
+                    ),
+                )
+            elif remaining <= timedelta(days=3):
+                key = (vps.name, "soon")
+                if key in self._notified:
+                    continue
+                self._notified.add(key)
+                await self._notify(
+                    vps,
+                    info_embed(
+                        "Your VPS expires soon",
+                        f"`{vps.name}` expires <t:{int(expires.timestamp())}:R>. "
+                        "Ask staff to enable auto-renew if you want to keep it.",
+                    ),
+                )
+
+    async def _notify(self, vps: VPS, embed: discord.Embed) -> None:
+        try:
+            user = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
+            await user.send(embed=embed)
+        except (discord.HTTPException, AttributeError):
+            log.info("Could not notify owner %s about %s", vps.owner_id, vps.name)
+
+
+async def setup(bot: commands.Bot) -> None:
+    await bot.add_cog(Renewals(bot))

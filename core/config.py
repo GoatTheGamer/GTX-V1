@@ -1,0 +1,126 @@
+"""Runtime configuration for Miracle VM1.
+
+Every value can be overridden from the environment (or a .env file next to
+bot.py).  See .env.example for a documented list.
+"""
+
+from __future__ import annotations
+
+import os
+from dataclasses import dataclass
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+
+def _env(name: str, default: str | None = None) -> str:
+    value = os.getenv(name, default)
+    if value is None:
+        raise RuntimeError(f"Missing required environment variable: {name}")
+    return value.strip()
+
+
+def _env_int(name: str, default: int) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+def _env_bool(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _env_optional_int(name: str) -> int | None:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return int(raw.strip())
+    except ValueError as exc:
+        raise RuntimeError(f"{name} must be an integer, got {raw!r}") from exc
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Immutable snapshot of the bot configuration."""
+
+    token: str
+    owner_id: int
+    prefix: str
+    image: str
+    brand_name: str
+    brand_version: str
+    public_host: str
+    data_dir: Path
+    log_level: str
+    kvm_device: str
+    require_kvm: bool
+    vps_ttl_days: int
+    ram_min: int
+    ram_max: int
+    cpu_min: int
+    cpu_max: int
+    disk_min: int
+    disk_max: int
+    ssh_port_base: int
+    novnc_port_base: int
+    web_port_base: int
+    port_span: int
+    guild_id: int | None
+
+    @classmethod
+    def from_env(cls) -> "Settings":
+        token = _env("DISCORD_TOKEN")
+        raw_owner = _env("BOT_OWNER_ID")
+        try:
+            owner_id = int(raw_owner)
+        except ValueError as exc:
+            raise RuntimeError(f"BOT_OWNER_ID must be a Discord user ID, got {raw_owner!r}") from exc
+
+        ram_min = _env_int("RAM_MIN", 512)
+        ram_max = _env_int("RAM_MAX", 32768)
+        cpu_min = _env_int("CPU_MIN", 1)
+        cpu_max = _env_int("CPU_MAX", 16)
+        disk_min = _env_int("DISK_MIN", 8)
+        disk_max = _env_int("DISK_MAX", 512)
+        if ram_min >= ram_max or cpu_min >= cpu_max or disk_min >= disk_max:
+            raise RuntimeError("Resource MIN values must be smaller than MAX values.")
+
+        return cls(
+            token=token,
+            owner_id=owner_id,
+            prefix=_env("PREFIX", ">") or ">",
+            image=_env("VPS_IMAGE", "hopingboyz/debian13vm"),
+            brand_name=_env("BRAND_NAME", "Debian"),
+            brand_version=_env("BRAND_VERSION", "13"),
+            public_host=_env("PUBLIC_HOST", ""),
+            data_dir=Path(_env("DATA_DIR", "data")).expanduser(),
+            log_level=_env("LOG_LEVEL", "INFO").upper(),
+            kvm_device=_env("KVM_DEVICE", "/dev/kvm"),
+            require_kvm=_env_bool("REQUIRE_KVM", True),
+            vps_ttl_days=max(1, _env_int("VPS_TTL_DAYS", 30)),
+            ram_min=ram_min,
+            ram_max=ram_max,
+            cpu_min=cpu_min,
+            cpu_max=cpu_max,
+            disk_min=disk_min,
+            disk_max=disk_max,
+            ssh_port_base=_env_int("SSH_PORT_BASE", 20000),
+            novnc_port_base=_env_int("NOVNC_PORT_BASE", 30000),
+            web_port_base=_env_int("WEB_PORT_BASE", 40000),
+            port_span=_env_int("PORT_SPAN", 1000),
+            guild_id=_env_optional_int("GUILD_ID"),
+        )
+
+    @property
+    def display_host(self) -> str:
+        return self.public_host or "your-server-ip"

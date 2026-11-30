@@ -1,0 +1,142 @@
+"""Miracle VM1 — a Discord front end for Docker-based VPS instances.
+
+Designed to run inside a plain container (no systemd): all VM lifecycle work
+goes through the Docker socket, state lives in a JSON file and the process is
+kept alive by Docker's restart policy.
+"""
+
+from __future__ import annotations
+
+import logging
+import sys
+
+import discord
+from discord.ext import commands
+
+from core.config import Settings
+from core.docker_manager import DockerManager, VPSRuntimeError
+from core.store import Store, VPS
+from core.ui import error_embed
+from core.utils import utcnow
+
+log = logging.getLogger("miracle")
+
+EXTENSIONS = ("cogs.general", "cogs.vps", "cogs.admin", "cogs.tasks")
+
+
+class MiracleVM(commands.Bot):
+    def __init__(self, settings: Settings) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        super().__init__(
+            command_prefix=commands.when_mentioned_or(settings.prefix),
+            intents=intents,
+            help_command=None,
+            case_insensitive=True,
+            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+            owner_id=settings.owner_id,
+        )
+        self.settings = settings
+        self.store = Store(settings.data_dir / "data.json")
+        self.docker = DockerManager(settings)
+        self.started_at = utcnow()
+        self.docker_version = "unavailable"
+
+    # ------------------------------------------------------------- lifecycle
+    async def setup_hook(self) -> None:
+        await self.store.load()
+        try:
+            self.docker_version = await self.docker.connect()
+            log.info("Connected to Docker %s", self.docker_version)
+        except VPSRuntimeError as exc:
+            log.error("Docker is not reachable: %s", exc)
+
+        for extension in EXTENSIONS:
+            await self.load_extension(extension)
+        log.info("Loaded %d extension(s)", len(EXTENSIONS))
+
+    async def on_ready(self) -> None:
+        user = self.user
+        log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
+        try:
+            await self.change_presence(
+                activity=discord.Activity(type=discord.ActivityType.watching, name="the VPS fleet")
+            )
+        except discord.HTTPException:
+            pass
+
+    # --------------------------------------------------------------- helpers
+    def is_staff(self, user: discord.abc.User) -> bool:
+        return user.id == self.settings.owner_id or self.store.is_admin(user.id)
+
+    def can_manage(self, user: discord.abc.User, vps: VPS) -> bool:
+        return user.id == vps.owner_id or self.is_staff(user)
+
+    # ---------------------------------------------------------------- errors
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        if isinstance(error, commands.CommandInvokeError):
+            error = error.original  # type: ignore[assignment]
+
+        if isinstance(error, commands.CommandNotFound):
+            return
+        if isinstance(error, commands.CommandOnCooldown):
+            await ctx.reply(
+                embed=error_embed("Slow down", f"Try again in **{error.retry_after:.0f}s**."),
+                mention_author=False,
+            )
+            return
+        if isinstance(error, commands.NoPrivateMessage):
+            await ctx.reply(embed=error_embed("Server only", "This command only works inside a server."))
+            return
+        if isinstance(error, commands.CheckFailure):
+            text = str(error) or "You don't have permission to use this command."
+            await ctx.reply(embed=error_embed("Not allowed", text), mention_author=False)
+            return
+        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument, commands.BadUnionArgument)):
+            await ctx.reply(
+                embed=error_embed(
+                    "Bad command",
+                    f"{error}\nUse `{ctx.prefix}help` to see the syntax.",
+                ),
+                mention_author=False,
+            )
+            return
+        if isinstance(error, VPSRuntimeError):
+            await ctx.reply(embed=error_embed("VPS error", str(error)), mention_author=False)
+            return
+
+        log.error("Unhandled error in command %s", ctx.command, exc_info=error)
+        await ctx.reply(
+            embed=error_embed("Something went wrong", "The error was logged. Ask a bot admin to check the logs."),
+            mention_author=False,
+        )
+
+    async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
+        log.exception("Unhandled error in event %s", event_method)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+    try:
+        settings = Settings.from_env()
+    except RuntimeError as exc:
+        log.critical("Configuration error: %s", exc)
+        sys.exit(1)
+
+    logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
+    settings.data_dir.mkdir(parents=True, exist_ok=True)
+
+    bot = MiracleVM(settings)
+    try:
+        bot.run(settings.token, log_handler=None)
+    except KeyboardInterrupt:
+        log.info("Interrupted, shutting down")
+
+
+if __name__ == "__main__":
+    main()

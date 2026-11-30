@@ -1,0 +1,24 @@
+services:
+  miracle-vm1:
+    build: .
+    image: miracle-vm1
+    container_name: miracle-vm1
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # The bot drives the host Docker daemon through this socket. It is root
+      # equivalent on the host, so keep the bot in a trusted environment.
+      - /var/run/docker.sock:/var/run/docker.sock
+      # VPS records + passwords survive container rebuilds.
+      - ./data:/app/data
+    # The VPS containers themselves need /dev/kvm, which Docker resolves on the
+    # host. Mount it here only if you also want the bot to be able to see it:
+    # devices:
+    #   - /dev/kvm:/dev/kvm
+    stop_grace_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
