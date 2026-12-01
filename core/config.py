@@ -1,19 +1,20 @@
 """Runtime configuration for Miracle VM1.
 
 Every value can be overridden from the environment (or a .env file next to
-bot.py).  See .env.example for a documented list.
+bot.py).  `scripts/install.sh` writes that file for you and asks for the values
+it cannot guess.
 """
 
 from __future__ import annotations
 
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
 
-from core.distros import DEFAULT_DISTRO
+from core.distros import DEFAULT_DISTRO, DISTROS
 
 load_dotenv()
 
@@ -54,11 +55,7 @@ def _env_optional_int(name: str) -> int | None:
 
 @dataclass(frozen=True)
 class Node:
-    """One physical host the bot deploys on.
-
-    The bot manages the machine it runs on, so a node is only a label shown in
-    the wizard (`main`, `node-2`, ...).
-    """
+    """One physical host the bot deploys on (a label only)."""
 
     name: str
 
@@ -71,17 +68,12 @@ def _parse_nodes(raw: str) -> tuple[Node, ...]:
     nodes: list[Node] = []
     seen: set[str] = set()
     for chunk in re.split(r"[,;]", raw or ""):
-        item = chunk.strip()
-        if not item:
-            continue
-        name = item.split("=", 1)[0].strip().lower()
+        name = chunk.strip().split("=", 1)[0].strip().lower()
         if not name or name in seen:
             continue
         seen.add(name)
         nodes.append(Node(name=name))
-    if not nodes:
-        nodes.append(Node("main"))
-    return tuple(nodes)
+    return tuple(nodes or [Node("main")])
 
 
 @dataclass(frozen=True)
@@ -93,19 +85,14 @@ class Settings:
     prefix: str
     public_host: str
     data_dir: Path
-    vm_dir: Path
-    image_dir: Path
-    qemu_bin: str
-    qemu_img_bin: str
-    qemu_accel: str
+    docker_bin: str
+    container_prefix: str
     log_level: str
     vps_ttl_days: int
-    ram_min: int
-    ram_max: int
-    cpu_min: int
-    cpu_max: int
-    disk_min: int
-    disk_max: int
+    # One specification for every machine.
+    vps_ram: int
+    vps_cores: int
+    vps_disk: int
     ssh_port_base: int
     port_span: int
     watch_interval: int
@@ -114,6 +101,10 @@ class Settings:
     guild_id: int | None
     nodes: tuple[Node, ...]
     default_distro: str
+    restart_policy: str
+    boot_timeout: int
+    sshx_auto_install: bool
+    images: dict[str, str] = field(default_factory=dict)
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -124,15 +115,21 @@ class Settings:
         except ValueError as exc:
             raise RuntimeError(f"BOT_OWNER_ID must be a Discord user ID, got {raw_owner!r}") from exc
 
-        # Sellable plans: 1 GB .. 128 GB RAM, 1 .. 16 cores, 8 .. 500 GB disk.
-        ram_min = _env_int("RAM_MIN", 1024)
-        ram_max = _env_int("RAM_MAX", 128 * 1024)
-        cpu_min = _env_int("CPU_MIN", 1)
-        cpu_max = _env_int("CPU_MAX", 16)
-        disk_min = _env_int("DISK_MIN", 8)
-        disk_max = _env_int("DISK_MAX", 500)
-        if ram_min >= ram_max or cpu_min >= cpu_max or disk_min >= disk_max:
-            raise RuntimeError("Resource MIN values must be smaller than MAX values.")
+        images = {key: distro.image for key, distro in DISTROS.items()}
+        for key in DISTROS:
+            override = os.getenv(f"IMAGE_{key.upper()}")
+            if override and override.strip():
+                images[key] = override.strip()
+
+        distro_key = (_env("DEFAULT_DISTRO", DEFAULT_DISTRO) or DEFAULT_DISTRO).lower()
+        if distro_key not in DISTROS:
+            distro_key = DEFAULT_DISTRO
+
+        ram = _env_int("VPS_RAM", 128 * 1024)  # megabytes
+        cores = _env_int("VPS_CPUS", 4)
+        disk = _env_int("VPS_DISK", 150)  # gigabytes
+        if min(ram, cores, disk) <= 0:
+            raise RuntimeError("VPS_RAM, VPS_CPUS and VPS_DISK must be greater than zero.")
 
         return cls(
             token=token,
@@ -140,29 +137,28 @@ class Settings:
             prefix=_env("PREFIX", ">") or ">",
             public_host=_env("PUBLIC_HOST", ""),
             data_dir=Path(_env("DATA_DIR", "data")).expanduser(),
-            vm_dir=Path(_env("VM_DIR", "/var/lib/miracle/vms")).expanduser(),
-            image_dir=Path(_env("IMAGE_DIR", "/var/lib/miracle/images")).expanduser(),
-            qemu_bin=_env("QEMU_BIN", "qemu-system-x86_64") or "qemu-system-x86_64",
-            qemu_img_bin=_env("QEMU_IMG_BIN", "qemu-img") or "qemu-img",
-            qemu_accel=_env("QEMU_ACCEL", "kvm") or "kvm",
+            docker_bin=_env("DOCKER_BIN", "docker") or "docker",
+            container_prefix=(_env("CONTAINER_PREFIX", "MIRACLE") or "MIRACLE").upper(),
             log_level=_env("LOG_LEVEL", "INFO").upper(),
             vps_ttl_days=max(1, _env_int("VPS_TTL_DAYS", 30)),
-            ram_min=ram_min,
-            ram_max=ram_max,
-            cpu_min=cpu_min,
-            cpu_max=cpu_max,
-            disk_min=disk_min,
-            disk_max=disk_max,
+            vps_ram=ram,
+            vps_cores=cores,
+            vps_disk=disk,
             ssh_port_base=_env_int("SSH_PORT_BASE", 22000),
-            port_span=max(10, _env_int("PORT_SPAN", 1000)),
+            port_span=max(16, _env_int("PORT_SPAN", 1000)),
             watch_interval=max(5, _env_int("WATCH_INTERVAL", 20)),
             suspend_on_exit=_env_bool("SUSPEND_ON_EXIT", True),
             alert_channel=_env_optional_int("ALERT_CHANNEL_ID"),
             guild_id=_env_optional_int("GUILD_ID"),
             nodes=_parse_nodes(_env("NODES", "main")),
-            default_distro=_env("DEFAULT_DISTRO", DEFAULT_DISTRO),
+            default_distro=distro_key,
+            restart_policy=_env("RESTART_POLICY", "unless-stopped") or "unless-stopped",
+            boot_timeout=max(120, _env_int("BOOT_TIMEOUT", 900)),
+            sshx_auto_install=_env_bool("SSHX_AUTO_INSTALL", True),
+            images=images,
         )
 
+    # ------------------------------------------------------------- helpers
     @property
     def display_host(self) -> str:
         return self.public_host or "your-server-ip"
@@ -172,7 +168,11 @@ class Settings:
         return self.nodes[0].name
 
     def node(self, name: str) -> Node:
-        for node in self.nodes:
-            if node.name == name:
-                return node
-        return self.nodes[0]
+        return next((node for node in self.nodes if node.name == name), self.nodes[0])
+
+    def image_for(self, distro: str) -> str:
+        return self.images.get(distro, DISTROS[DEFAULT_DISTRO].image)
+
+    @property
+    def spec_line(self) -> str:
+        return f"{self.vps_ram // 1024} GB RAM · {self.vps_cores} vCPU · {self.vps_disk} GB disk"

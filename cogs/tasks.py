@@ -1,21 +1,27 @@
 """Background work: the exit detector (watchdog) and renewals.
 
-The watchdog is the requested protection: if a machine stops running while the
-bot believes it should be running — the guest was powered off from inside, the
-QEMU process was killed, the guest panicked — the machine is **suspended**
-instead of being left dead, and everybody involved is told.  It can then be
-resumed with the RESUME button or `>resume`.
+The protection the panel promises: if a machine stops while the bot believes it
+should be running — somebody typed `poweroff` inside the guest, the guest
+crashed, the container was killed — the machine is **frozen** and marked
+suspended instead of being left dead, and everybody involved is told.  One
+button (`RESUME`) brings it back.
+
+Detection is precise: Docker restarts an `unless-stopped` container after an
+in-guest shutdown, which bumps the container's `RestartCount`.  A jump in that
+counter is an exit attempt, and the bot pauses the container immediately so
+nothing else can happen to it.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import timedelta
 
 import discord
 from discord.ext import commands, tasks
 
-from core.qemu_manager import VPSRuntimeError
+from core.docker_manager import VPSRuntimeError
 from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
 from core.ui import error_embed, info_embed, suspended_embed
 from core.utils import iso, utcnow
@@ -25,13 +31,13 @@ log = logging.getLogger("miracle.tasks")
 # Why a machine that should be running is not running any more.
 EXIT_REASONS = {
     "shutdown": "the guest was powered off from inside (shutdown, halt or poweroff)",
-    "stopped": "the QEMU process disappeared",
-    "crashed": "the guest crashed or panicked",
+    "crashed": "the machine crashed or restarted itself",
+    "stopped": "the container stopped",
     "suspended": "the machine was paused outside the panel",
 }
 
 # A machine that was just deployed needs a moment before it counts as "down".
-GRACE_SECONDS = 180
+GRACE_SECONDS = 240
 
 
 class Protection(commands.Cog):
@@ -54,9 +60,9 @@ class Protection(commands.Cog):
 
     @watch_loop.before_loop
     async def _wait_ready(self) -> None:
-        await self.bot.wait_until_ready()
-        interval = self.bot.settings.watch_interval
-        self.watch_loop.change_interval(seconds=interval)
+        while not self.bot.is_ready():
+            await asyncio.sleep(5)
+        self.watch_loop.change_interval(seconds=self.bot.settings.watch_interval)
 
     @watch_loop.error
     async def _watch_error(self, error: Exception) -> None:
@@ -72,15 +78,32 @@ class Protection(commands.Cog):
             created = vps.created_dt()
             if created is not None and (now - created).total_seconds() < GRACE_SECONDS:
                 continue
-            state = await self.bot.qemu.probe(vps)
+            state = await self.bot.docker.probe(vps)
+
+            if state.status == "paused":
+                await self.bot.store.update(
+                    vps.name,
+                    state=STATE_SUSPENDED,
+                    suspend_reason="paused outside the panel",
+                    suspended_at=vps.suspended_at or iso(now),
+                )
+                continue
+
+            if state.status == "running" and state.restarts <= vps.restarts_seen:
+                if state.restarts != vps.restarts_seen:
+                    await self.bot.store.update(vps.name, restarts_seen=state.restarts)
+                continue
+
             reason = EXIT_REASONS.get(state.runstate)
+            if state.status == "running" and state.restarts > vps.restarts_seen:
+                reason = "the guest tried to power off, was restarted by Docker and has been frozen"
             if reason is None:
                 continue
-            await self._suspend(vps, reason)
+            await self._suspend(vps, reason, restarts=state.restarts)
 
-    async def _suspend(self, vps: VPS, reason: str) -> None:
+    async def _suspend(self, vps: VPS, reason: str, *, restarts: int = 0) -> None:
         try:
-            await self.bot.qemu.suspend(vps)
+            await self.bot.docker.suspend(vps)
         except VPSRuntimeError:
             log.warning("Could not freeze %s before suspending it", vps.name, exc_info=True)
         await self.bot.store.update(
@@ -89,6 +112,7 @@ class Protection(commands.Cog):
             suspend_reason=reason,
             suspended_at=iso(utcnow()),
             exit_events=vps.exit_events + 1,
+            restarts_seen=max(restarts, vps.restarts_seen),
             last_state="suspended",
         )
         log.warning("Exit detected on %s (%s) — suspended", vps.name, reason)
@@ -108,8 +132,7 @@ class Protection(commands.Cog):
             if channel is not None:
                 try:
                     await channel.send(
-                        content=f"<@{vps.owner_id}> — exit detector triggered",
-                        embed=embed,
+                        content=f"<@{vps.owner_id}> — exit detector triggered", embed=embed
                     )
                 except discord.HTTPException:
                     pass
@@ -121,7 +144,8 @@ class Protection(commands.Cog):
 
     @renew_loop.before_loop
     async def _wait_renew(self) -> None:
-        await self.bot.wait_until_ready()
+        while not self.bot.is_ready():
+            await asyncio.sleep(5)
 
     @renew_loop.error
     async def _renew_error(self, error: Exception) -> None:
@@ -154,7 +178,7 @@ class Protection(commands.Cog):
                     continue
                 self._notified.add(key)
                 try:
-                    await self.bot.qemu.stop(vps)
+                    await self.bot.docker.stop(vps)
                 except VPSRuntimeError:
                     log.warning("Could not stop expired machine %s", vps.name, exc_info=True)
                 await self.bot.store.update(vps.name, state="off")

@@ -1,186 +1,206 @@
 #!/bin/sh
-# ===========================================================================
-#  Miracle VM1 - install.sh
+# Miracle VM1 - one-shot installer.
 #
-#  One-shot host setup: QEMU/KVM, Python, the bot's dependencies, storage
-#  folders and a background service (OpenRC on Alpine, systemd elsewhere).
+#   sudo ./scripts/install.sh
 #
-#    sudo ./scripts/install.sh
-#    sudo ./scripts/install.sh --no-service    # dependencies only
-#    sudo ./scripts/install.sh --no-deps       # venv + service only
+# It installs Docker + Python, creates a virtualenv, asks for the Discord
+# token / owner ID / host details, writes .env, registers a systemd service and
+# then starts the bot and shows its live logs.
 #
-#  POSIX sh, works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch.
-# ===========================================================================
+# Non-interactive use: set MIRACLE_YES=1 and export MIRACLE_TOKEN, MIRACLE_OWNER.
+
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-SERVICE=miracle-vm1
-INIT=miracle
-VM_DIR_DEFAULT=/var/lib/miracle/vms
-IMAGE_DIR_DEFAULT=/var/lib/miracle/images
+SERVICE="miracle"
+APP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ENV_FILE="$APP_DIR/.env"
+VENV="$APP_DIR/.venv"
+SERVICE_FILE="/etc/systemd/system/$SERVICE.service"
 
-DEPS=1
-SERVICE_ON=1
+say()  { printf '\033[1;36m==>\033[0m %s\n' "$1"; }
+warn() { printf '\033[1;33m[!]\033[0m %s\n' "$1"; }
+die()  { printf '\033[1;31m[x]\033[0m %s\n' "$1" >&2; exit 1; }
 
-while [ "$#" -gt 0 ]; do
-    case "$1" in
-        -h | --help)
-            sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
-            exit 0
-            ;;
-        --no-service) SERVICE_ON=0 ;;
-        --no-deps) DEPS=0 ;;
-        *) printf 'unknown option: %s\n' "$1" >&2; exit 1 ;;
-    esac
-    shift
-done
+[ "$(id -u)" -eq 0 ] || die "Run this as root:  sudo ./scripts/install.sh"
+[ -f "$APP_DIR/bot.py" ] || die "bot.py not found in $APP_DIR"
 
-say() { printf '%s\n' "$*"; }
-step() { printf '\n==> %s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
-
-[ -f "$ROOT/bot.py" ] || die "bot.py not found - run this from the GTX-V1 folder"
-
-SUDO=""
-if [ "$(id -u)" -ne 0 ]; then
-    if command -v sudo >/dev/null 2>&1; then
-        SUDO="sudo"
-    else
-        warn "not root and no sudo: system packages and the service will be skipped"
+# ---------------------------------------------------------------------------
+# 1. Questions
+# ---------------------------------------------------------------------------
+ask() {
+    # ask VAR "Question" "default"
+    _name=$1
+    _text=$2
+    _def=${3:-}
+    if [ -n "${MIRACLE_YES:-}" ]; then
+        eval "$_name=\$_def"
+        return
     fi
+    printf '%s' "$_text"
+    [ -n "$_def" ] && printf ' [%s]' "$_def"
+    printf ': '
+    _answer=""
+    read -r _answer || _answer=""
+    [ -n "$_answer" ] || _answer=$_def
+    eval "$_name=\$_answer"
+}
+
+detect_ip() {
+    _ip=$(curl -fsS --max-time 6 https://api.ipify.org 2>/dev/null || true)
+    [ -n "$_ip" ] || _ip=$(hostname -I 2>/dev/null | awk '{print $1}')
+    [ -n "$_ip" ] || _ip="127.0.0.1"
+    printf '%s' "$_ip"
+}
+
+say "Miracle VM1 installer"
+printf '\nI need a few values. Press Enter to accept the value in [brackets].\n\n'
+
+DISCORD_TOKEN=${MIRACLE_TOKEN:-}
+BOT_OWNER_ID=${MIRACLE_OWNER:-}
+
+if [ -z "$DISCORD_TOKEN" ]; then
+    ask DISCORD_TOKEN "Discord bot token" ""
+    [ -n "$DISCORD_TOKEN" ] || die "A bot token is required (Discord Developer Portal > Bot > Reset Token)."
+fi
+if [ -z "$BOT_OWNER_ID" ]; then
+    ask BOT_OWNER_ID "Your Discord user ID (owner)" ""
+    case "$BOT_OWNER_ID" in
+        ''|*[!0-9]*) die "The owner ID must be a number (enable Developer Mode > right click yourself > Copy User ID)." ;;
+    esac
 fi
 
-# --------------------------------------------------------------- dependencies
-install_deps() {
-    if [ "$(id -u)" -ne 0 ] && [ -z "$SUDO" ]; then
-        warn "skipping system packages: run this script as root (sudo)"
-        return 0
-    fi
-    step "Installing QEMU, xorriso and Python"
-    if command -v apk >/dev/null 2>&1; then
-        $SUDO apk add --no-cache python3 py3-pip py3-virtualenv \
-            qemu-system-x86_64 qemu-img xorriso ca-certificates
-    elif command -v apt-get >/dev/null 2>&1; then
-        $SUDO apt-get update
-        $SUDO apt-get install -y python3 python3-venv python3-pip \
-            qemu-system-x86 qemu-utils xorriso ca-certificates
-    elif command -v dnf >/dev/null 2>&1; then
-        $SUDO dnf install -y python3 python3-pip qemu-kvm qemu-img xorriso ca-certificates
-    elif command -v pacman >/dev/null 2>&1; then
-        $SUDO pacman -Sy --noconfirm python python-pip qemu-base xorriso ca-certificates
-    else
-        die "unknown package manager - install python3, qemu-system-x86_64, qemu-img and xorriso yourself"
-    fi
-}
+DEFAULT_IP=$(detect_ip)
+ask PREFIX "Command prefix" ">"
+ask PUBLIC_HOST "Public IP or hostname members connect to" "$DEFAULT_IP"
+ask VPS_RAM "RAM per machine in MB (131072 = 128 GB)" "131072"
+ask VPS_CPUS "CPU cores per machine" "4"
+ask VPS_DISK "Disk per machine in GB" "150"
+ask SSH_PORT_BASE "First SSH port" "22000"
+ask ALERT_CHANNEL_ID "Alert channel ID (optional, Enter to skip)" ""
+ask GUILD_ID "Restrict to one server ID (optional, Enter to skip)" ""
 
-# ------------------------------------------------------------------ python env
-setup_venv() {
-    step "Creating the Python environment"
-    command -v python3 >/dev/null 2>&1 || die "python3 is missing"
-    if [ ! -x "$ROOT/.venv/bin/python" ]; then
-        python3 -m venv "$ROOT/.venv"
+printf '\n'
+say "Installing dependencies (this takes a few minutes)"
+
+# ---------------------------------------------------------------------------
+# 2. Packages
+# ---------------------------------------------------------------------------
+if command -v apt-get >/dev/null 2>&1; then
+    export DEBIAN_FRONTEND=noninteractive
+    apt-get update -qq || warn "apt-get update reported a problem, continuing"
+    apt-get install -y -qq python3 python3-venv python3-pip curl ca-certificates >/dev/null || \
+        die "Could not install python3 / curl with apt-get"
+elif command -v dnf >/dev/null 2>&1; then
+    dnf install -y python3 python3-pip curl ca-certificates >/dev/null || die "dnf install failed"
+elif command -v pacman >/dev/null 2>&1; then
+    pacman -Sy --noconfirm python python-pip curl ca-certificates >/dev/null || die "pacman failed"
+else
+    warn "Unknown package manager - make sure python3, pip and curl are installed"
+fi
+
+if ! command -v docker >/dev/null 2>&1; then
+    say "Installing Docker"
+    if curl -fsSL https://get.docker.com -o /tmp/miracle-get-docker.sh 2>/dev/null; then
+        sh /tmp/miracle-get-docker.sh >/dev/null 2>&1 || warn "Docker install script failed"
     fi
-    "$ROOT/.venv/bin/python" -m pip install --upgrade pip >/dev/null 2>&1 || true
-    "$ROOT/.venv/bin/python" -m pip install -r "$ROOT/requirements.txt"
-    say "  venv: $ROOT/.venv"
-}
+    if ! command -v docker >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
+        apt-get install -y -qq docker.io >/dev/null 2>&1 || true
+    fi
+fi
+command -v docker >/dev/null 2>&1 || die "Docker is not installed. Install it, then run this script again."
 
-# -------------------------------------------------------------------- storage
-setup_dirs() {
-    step "Preparing machine storage"
-    VM_DIR=$(sed -n 's/^VM_DIR=//p' "$ROOT/.env" 2>/dev/null | tail -n 1)
-    IMAGE_DIR=$(sed -n 's/^IMAGE_DIR=//p' "$ROOT/.env" 2>/dev/null | tail -n 1)
-    VM_DIR=${VM_DIR:-$VM_DIR_DEFAULT}
-    IMAGE_DIR=${IMAGE_DIR:-$IMAGE_DIR_DEFAULT}
-    $SUDO mkdir -p "$VM_DIR" "$IMAGE_DIR"
-    say "  disks : $VM_DIR"
-    say "  images: $IMAGE_DIR"
-}
+systemctl enable --now docker >/dev/null 2>&1 || warn "Could not enable the Docker service"
+if ! docker info >/dev/null 2>&1; then
+    warn "The Docker daemon is not answering yet - it may need a few seconds."
+fi
 
-# -------------------------------------------------------------------- service
-install_service() {
-    step "Installing the background service"
-    if command -v rc-service >/dev/null 2>&1 || [ -d /run/openrc ]; then
-        cat > /tmp/$INIT.initd <<EOF
-#!/sbin/openrc-run
-name="$SERVICE"
-description="Miracle VM1 Discord bot (QEMU/KVM)"
-command="$ROOT/.venv/bin/python"
-command_args="$ROOT/bot.py"
-command_background=true
-directory="$ROOT"
-pidfile="/run/\${RC_SVCNAME}.pid"
-output_log="/var/log/$SERVICE.log"
-error_log="/var/log/$SERVICE.log"
-depend() {
-    need net
-    after firewall
-}
-EOF
-        $SUDO install -m 0755 /tmp/$INIT.initd "/etc/init.d/$INIT"
-        $SUDO rc-update add "$INIT" default >/dev/null 2>&1 || true
-        $SUDO rc-service "$INIT" restart >/dev/null 2>&1 || $SUDO rc-service "$INIT" start || true
-        say "  OpenRC service: /etc/init.d/$INIT"
-    elif command -v systemctl >/dev/null 2>&1; then
-        cat > /tmp/$SERVICE.service <<EOF
+if [ -e /dev/kvm ]; then
+    say "Hardware virtualisation detected (/dev/kvm)"
+else
+    warn "/dev/kvm is missing. Enable virtualisation (or nested KVM) or machines will be very slow."
+fi
+
+# ---------------------------------------------------------------------------
+# 3. Python environment
+# ---------------------------------------------------------------------------
+say "Creating the Python environment"
+[ -d "$VENV" ] || python3 -m venv "$VENV"
+"$VENV/bin/pip" install --quiet --upgrade pip >/dev/null 2>&1 || true
+"$VENV/bin/pip" install --quiet -r "$APP_DIR/requirements.txt" || die "pip install failed"
+
+# ---------------------------------------------------------------------------
+# 4. .env
+# ---------------------------------------------------------------------------
+say "Writing $ENV_FILE"
+umask 077
+cat > "$ENV_FILE" <<ENVEOF
+# Miracle VM1 configuration - generated by scripts/install.sh
+DISCORD_TOKEN=$DISCORD_TOKEN
+BOT_OWNER_ID=$BOT_OWNER_ID
+PREFIX=$PREFIX
+PUBLIC_HOST=$PUBLIC_HOST
+
+# One specification for every machine
+VPS_RAM=$VPS_RAM
+VPS_CPUS=$VPS_CPUS
+VPS_DISK=$VPS_DISK
+
+SSH_PORT_BASE=$SSH_PORT_BASE
+PORT_SPAN=1000
+BOOT_TIMEOUT=900
+WATCH_INTERVAL=20
+SUSPEND_ON_EXIT=true
+SSHX_AUTO_INSTALL=true
+CONTAINER_PREFIX=MIRACLE
+RESTART_POLICY=unless-stopped
+VPS_TTL_DAYS=30
+DEFAULT_DISTRO=debian13
+LOG_LEVEL=INFO
+ENVEOF
+[ -z "$ALERT_CHANNEL_ID" ] || printf 'ALERT_CHANNEL_ID=%s\n' "$ALERT_CHANNEL_ID" >> "$ENV_FILE"
+[ -z "$GUILD_ID" ] || printf 'GUILD_ID=%s\n' "$GUILD_ID" >> "$ENV_FILE"
+chmod 600 "$ENV_FILE"
+
+# ---------------------------------------------------------------------------
+# 5. systemd service
+# ---------------------------------------------------------------------------
+say "Registering the systemd service ($SERVICE)"
+cat > "$SERVICE_FILE" <<UNITEOF
 [Unit]
-Description=Miracle VM1 Discord bot (QEMU/KVM)
-After=network-online.target
-Wants=network-online.target
+Description=Miracle VM1 - Discord virtual machine bot
+After=network-online.target docker.service
+Wants=network-online.target docker.service
 
 [Service]
 Type=simple
-WorkingDirectory=$ROOT
-ExecStart=$ROOT/.venv/bin/python $ROOT/bot.py
+WorkingDirectory=$APP_DIR
+EnvironmentFile=$ENV_FILE
+ExecStart=$VENV/bin/python $APP_DIR/bot.py
 Restart=always
 RestartSec=5
-Environment=PYTHONUNBUFFERED=1
+StandardOutput=journal
+StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
-EOF
-        $SUDO install -m 0644 /tmp/$SERVICE.service "/etc/systemd/system/$SERVICE.service"
-        $SUDO systemctl daemon-reload
-        $SUDO systemctl enable --now "$SERVICE" >/dev/null 2>&1 || true
-        $SUDO systemctl restart "$SERVICE" || true
-        say "  systemd service: $SERVICE"
-    else
-        warn "no OpenRC or systemd here. Start the bot with:"
-        warn "  cd $ROOT && ./.venv/bin/python bot.py"
-    fi
-}
+UNITEOF
 
-# ----------------------------------------------------------------------- main
-say "Miracle VM1 installer"
-say "folder: $ROOT"
+systemctl daemon-reload
+systemctl enable "$SERVICE" >/dev/null 2>&1 || true
+systemctl restart "$SERVICE"
+sleep 3
 
-[ "$DEPS" -eq 1 ] && install_deps
-setup_venv
+printf '\n'
+say "Installed. Commands you will want:"
+printf '   systemctl status %s      # is it running?\n' "$SERVICE"
+printf '   journalctl -u %s -f      # live logs\n' "$SERVICE"
+printf '   systemctl restart %s     # after editing .env\n\n' "$SERVICE"
 
-if [ ! -f "$ROOT/.env" ]; then
-    cp "$ROOT/.env.example" "$ROOT/.env"
-    chmod 600 "$ROOT/.env"
-    warn ".env created from .env.example - set DISCORD_TOKEN, BOT_OWNER_ID and PUBLIC_HOST"
-fi
-setup_dirs
-
-step "Checking the host"
-if [ -e /dev/kvm ]; then
-    say "  /dev/kvm       : present (hardware virtualisation available)"
+if systemctl is-active --quiet "$SERVICE"; then
+    say "Bot started - showing logs (Ctrl+C to leave, the bot keeps running)"
+    exec journalctl -u "$SERVICE" -n 40 -f
 else
-    warn "/dev/kvm is missing - machines cannot boot with accel=kvm."
-    warn "Enable VT-x/AMD-V (or nested virtualisation) and reload kvm_intel/kvm_amd."
+    warn "The service is not running. Logs:"
+    journalctl -u "$SERVICE" -n 40 --no-pager || true
+    exit 1
 fi
-for bin in qemu-system-x86_64 qemu-img xorriso; do
-    if command -v "$bin" >/dev/null 2>&1; then say "  $bin : OK"; else warn "  $bin : MISSING"; fi
-done
-
-[ "$SERVICE_ON" -eq 1 ] && install_service
-
-step "Done"
-say "1. edit  $ROOT/.env"
-say "2. start: sudo rc-service $INIT restart   (Alpine)"
-say "         sudo systemctl restart $SERVICE  (systemd)"
-say "3. in Discord: >ping, then >create @user"

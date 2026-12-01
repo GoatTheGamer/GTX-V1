@@ -1,142 +1,96 @@
 #!/bin/sh
-# ===========================================================================
-#  Miracle VM1 - fix.sh
-#
-#  Host-side tool for the QEMU machines the bot manages.
-#
-#    ./scripts/fix.sh --list                 # every machine, pid and disk
-#    ./scripts/fix.sh --console <name>       # last 40 lines of the guest console
-#    ./scripts/fix.sh --stop <name>          # kill one machine's QEMU process
-#    ./scripts/fix.sh --diagnose             # qemu / kvm / xorriso / folders
-#    ./scripts/fix.sh --restart              # restart the bot service
-#    ./scripts/fix.sh --rebuild              # reinstall deps, then restart
-#
-#  Works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch - POSIX sh.
-# ===========================================================================
+# Troubleshooting helper.
+#   ./scripts/fix.sh --list                 every machine container
+#   ./scripts/fix.sh --logs <name>          last lines of a machine's container
+#   ./scripts/fix.sh --shell <name>         shell inside the guest over SSH
+#   ./scripts/fix.sh --stop <name>          stop a machine container
+#   ./scripts/fix.sh --diagnose             docker, KVM, images, service
+#   ./scripts/fix.sh --pull                 pull every OS image
+#   ./scripts/fix.sh --restart              restart the bot service
+
 set -eu
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-SERVICE=miracle-vm1
-INIT=miracle
+APP_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+SERVICE="miracle"
 
-VM_DIR=${VM_DIR:-}
-if [ -z "$VM_DIR" ] && [ -f "$ROOT/.env" ]; then
-    VM_DIR=$(sed -n 's/^VM_DIR=//p' "$ROOT/.env" | tail -n 1)
-fi
-VM_DIR=${VM_DIR:-/var/lib/miracle/vms}
+say() { printf '\033[1;36m==>\033[0m %s\n' "$1"; }
+die() { printf '\033[1;31m[x]\033[0m %s\n' "$1" >&2; exit 1; }
 
-say() { printf '%s\n' "$*"; }
-step() { printf '\n==> %s\n' "$*"; }
-warn() { printf 'warning: %s\n' "$*" >&2; }
-die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+need_docker() { command -v docker >/dev/null 2>&1 || die "Docker is not installed"; }
 
-usage() {
-    sed -n '3,16p' "$0" | sed 's/^# \{0,1\}//'
-    exit "${1:-0}"
-}
-
-restart_service() {
-    if [ -f "/etc/init.d/$INIT" ] && command -v rc-service >/dev/null 2>&1; then
-        $SUDO rc-service "$INIT" restart
-    elif command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/$SERVICE.service" ]; then
-        $SUDO systemctl restart "$SERVICE"
-        $SUDO systemctl --no-pager --lines=15 status "$SERVICE" 2>&1 | sed -n '1,25p' || true
-    else
-        warn "no service installed - restart the bot by hand:"
-        warn "  cd $ROOT && ./.venv/bin/python bot.py"
-    fi
-}
-
-SUDO=""
-if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
-    SUDO="sudo"
-fi
-
-machine_state() {
-    # machine_state <dir>
-    pidfile="$1/qemu.pid"
-    if [ ! -f "$pidfile" ]; then
-        echo "off"
-        return 0
-    fi
-    pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        echo "running (pid $pid)"
-    else
-        echo "stopped (stale pid)"
-    fi
-}
-
-list_machines() {
-    step "Machines in $VM_DIR"
-    found=0
-    for dir in "$VM_DIR"/*/; do
-        [ -d "$dir" ] || continue
-        found=1
-        name=$(basename "$dir")
-        size=$(du -h "$dir/disk.qcow2" 2>/dev/null | cut -f1)
-        say "  $name"
-        say "    state : $(machine_state "$dir")"
-        say "    disk  : ${size:-missing}"
-    done
-    [ "$found" -eq 1 ] || say "  (no machines deployed yet)"
-}
-
-diagnose() {
-    step "Host check"
-    for bin in qemu-system-x86_64 qemu-img xorriso cloud-init; do
-        if command -v "$bin" >/dev/null 2>&1; then
-            say "  $bin : OK"
-        else
-            say "  $bin : missing (cloud-init is optional)"
-        fi
-    done
-    if [ -e /dev/kvm ]; then
-        say "  /dev/kvm : present"
-    else
-        warn "  /dev/kvm : MISSING - KVM machines cannot boot"
-    fi
-    for dir in "$VM_DIR" "/var/lib/miracle/images"; do
-        if [ -d "$dir" ] && [ -w "$dir" ]; then
-            say "  $dir : writable"
-        else
-            warn "  $dir : missing or not writable"
-        fi
-    done
+images() {
+    printf '%s\n' \
+        "hopingboyz/ubuntu22.04" \
+        "hopingboyz/ubuntu" \
+        "hopingboyz/debain12" \
+        "hopingboyz/debian13vm"
 }
 
 case "${1:-}" in
-    "" | -h | --help) usage 0 ;;
-    --list | list) list_machines ;;
-    --console | console | --logs | logs)
-        shift
-        [ "$#" -ge 1 ] || die "usage: ./scripts/fix.sh --console <name>"
-        [ -f "$VM_DIR/$1/console.log" ] || die "no console log for $1"
-        say "==> console of $1 (last 40 lines)"
-        tail -n 40 "$VM_DIR/$1/console.log"
+    --list)
+        need_docker
+        docker ps -a --filter "label=miracle.managed=1" \
+            --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
         ;;
-    --stop | stop)
-        shift
-        [ "$#" -ge 1 ] || die "usage: ./scripts/fix.sh --stop <name>"
-        [ -f "$VM_DIR/$1/qemu.pid" ] || die "$1 not found"
-        pid=$(cat "$VM_DIR/$1/qemu.pid")
-        say "stopping $1 (pid $pid)"
-        kill "$pid" 2>/dev/null || true
-        sleep 1
-        kill -9 "$pid" 2>/dev/null || true
+    --logs)
+        need_docker
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --logs <container>"
+        docker logs --tail 60 "$2"
         ;;
-    --diagnose | diagnose | --check) diagnose ;;
-    --restart | restart)
-        step "Restarting the bot"
-        restart_service
+    --shell)
+        need_docker
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --shell <container>"
+        port=$(docker port "$2" 2222/tcp 2>/dev/null | head -n1 | sed 's/.*://')
+        [ -n "$port" ] || die "No published SSH port on $2"
+        printf 'Connecting to the guest on 127.0.0.1:%s (root)\n' "$port"
+        exec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" root@127.0.0.1
         ;;
-    --rebuild | rebuild)
-        step "Reinstalling dependencies"
-        "$ROOT/scripts/install.sh" --no-service
-        restart_service
+    --stop)
+        need_docker
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --stop <container>"
+        docker stop -t 20 "$2"
+        ;;
+    --diagnose)
+        say "Bot service"
+        systemctl is-active "$SERVICE" || true
+        say "Docker"
+        if command -v docker >/dev/null 2>&1; then
+            docker version --format 'client/server: {{.Client.Version}} / {{.Server.Version}}' 2>/dev/null || \
+                printf 'the daemon is not answering\n'
+        else
+            printf 'docker is not installed\n'
+        fi
+        say "KVM"
+        if [ -e /dev/kvm ]; then printf '/dev/kvm present\n'; else printf '/dev/kvm MISSING\n'; fi
+        say "Images"
+        if command -v docker >/dev/null 2>&1; then
+            for image in $(images); do
+                if docker image inspect "$image" >/dev/null 2>&1; then
+                    printf '  pulled   %s\n' "$image"
+                else
+                    printf '  missing  %s\n' "$image"
+                fi
+            done
+        fi
+        say "Fleet"
+        if command -v docker >/dev/null 2>&1; then
+            docker ps -a --filter "label=miracle.managed=1" --format '  {{.Names}}  {{.Status}}'
+        fi
+        say "Bot logs"
+        journalctl -u "$SERVICE" -n 20 --no-pager || true
+        ;;
+    --pull)
+        need_docker
+        for image in $(images); do
+            say "Pulling $image"
+            docker pull "$image" || printf '  could not pull %s\n' "$image"
+        done
+        ;;
+    --restart)
+        systemctl restart "$SERVICE"
+        journalctl -u "$SERVICE" -n 20 --no-pager || true
         ;;
     *)
-        die "unknown option: $1 (try --help)"
+        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
         ;;
 esac

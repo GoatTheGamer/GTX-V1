@@ -1,4 +1,4 @@
-"""Staff and owner commands: staff list, delete, renew, fleet listing, engine."""
+"""Staff and owner commands: staff list, delete, renew, fleet, engine, images."""
 
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ import discord
 from discord.ext import commands
 
 from core.checks import is_staff
-from core.distros import distro_label
-from core.qemu_manager import VPSRuntimeError
+from core.distros import DISTRO_ORDER, distro_label, get_distro
+from core.docker_manager import VPSRuntimeError
 from core.ui import (
     ConfirmView,
     delete_summary,
@@ -24,8 +24,6 @@ from core.ui import (
 from core.utils import human_delta, iso, parse_bool, truncate, utcnow
 
 log = logging.getLogger("miracle.admin")
-
-STATE_ICONS = {"running": "🟢", "suspended": "🟠", "off": "⚪"}
 
 
 class Admin(commands.Cog):
@@ -52,7 +50,7 @@ class Admin(commands.Cog):
             return
         if member.id == self.bot.settings.owner_id:
             await ctx.reply(
-                embed=info_embed("Already in charge", "That's you — the bot owner always has full access."),
+                embed=info_embed("Already in charge", "That's you — the owner always has full access."),
                 mention_author=False,
             )
             return
@@ -63,7 +61,7 @@ class Admin(commands.Cog):
             )
         else:
             await ctx.reply(
-                embed=info_embed("Already an admin", f"{member.mention} is already on the staff list."),
+                embed=info_embed("Already an admin", f"{member.mention} is already on staff."),
                 mention_author=False,
             )
 
@@ -94,8 +92,10 @@ class Admin(commands.Cog):
         if admins:
             lines += [f"🛡️ <@{user_id}>" for user_id in admins]
         else:
-            lines.append("No extra admins yet. Add one with `{}admin add @user`.".format(ctx.prefix))
-        await ctx.reply(embed=info_embed("Staff list", truncate("\n".join(lines), 2000)), mention_author=False)
+            lines.append(f"No extra admins yet. Add one with `{ctx.prefix}admin add @user`.")
+        await ctx.reply(
+            embed=info_embed("Staff list", truncate("\n".join(lines), 2000)), mention_author=False
+        )
 
     # ----------------------------------------------------------------- delete
     @commands.group(name="delete", aliases=["destroy"], invoke_without_command=True)
@@ -164,7 +164,7 @@ class Admin(commands.Cog):
         failed: list[str] = []
         for vps in vps_list:
             try:
-                await self.bot.qemu.delete(vps)
+                await self.bot.docker.delete(vps)
             except VPSRuntimeError as exc:
                 failed.append(f"`{vps.name}`: {exc}")
                 continue
@@ -226,37 +226,33 @@ class Admin(commands.Cog):
             pass
 
     # ------------------------------------------------------------------- list
-    @commands.command(name="vpslist", aliases=["servers", "fleet"])
+    @commands.command(name="vpslist", aliases=["servers", "fleet", "list"])
     @commands.guild_only()
     @is_staff()
     async def vpslist(self, ctx: commands.Context) -> None:
         vps_list = self.bot.store.all()
         if not vps_list:
             await ctx.reply(
-                embed=info_embed("No machines yet", "Deploy the first one with `{}create`.".format(ctx.prefix)),
+                embed=info_embed("No machines yet", f"Deploy the first one with `{ctx.prefix}create`."),
                 mention_author=False,
             )
             return
 
         lines: list[str] = []
         for vps in sorted(vps_list, key=lambda item: item.created_at):
-            state = await self.bot.qemu.probe(vps)
-            icon = STATE_ICONS.get(state.runstate if state.runstate in STATE_ICONS else "off", "⚪")
-            if state.runstate == "running":
-                icon = "🟢"
-            elif state.runstate in {"suspended", "shutdown"}:
-                icon = "🟠"
-            else:
-                icon = "🔴"
-            renew = "auto-renew" if vps.renew else "expires " + (
-                f"<t:{int(vps.expires_dt().timestamp())}:R>" if vps.expires_dt() else "unknown"
+            state = await self.bot.docker.probe(vps)
+            icon = {"running": "🟢", "suspended": "🟠", "shutdown": "🔴"}.get(state.runstate, "⚪")
+            renew = "auto-renew" if vps.renew else (
+                "expires <t:{}:R>".format(int(vps.expires_dt().timestamp())) if vps.expires_dt() else "unknown"
             )
             lines.append(
                 f"{icon} `{vps.name}` — <@{vps.owner_id}> • {distro_label(vps.distro)} • "
-                f"{plan_line(vps)} • SSH `{vps.ssh_port}` • {state.runstate} • {renew}"
+                f"{plan_line(vps)} • SSH `{vps.ssh_port}` • {state.status} • {renew}"
             )
-        embed = info_embed(f"🖥️ {len(vps_list)} machine(s) deployed", truncate("\n".join(lines), 3900))
-        await ctx.reply(embed=embed, mention_author=False)
+        await ctx.reply(
+            embed=info_embed(f"🖥️ {len(vps_list)} machine(s) deployed", truncate("\n".join(lines), 3900)),
+            mention_author=False,
+        )
 
     # ------------------------------------------------------------------ stats
     @commands.command(name="stats", aliases=["engine", "sysinfo"])
@@ -264,26 +260,29 @@ class Admin(commands.Cog):
     @is_staff()
     async def stats(self, ctx: commands.Context) -> None:
         try:
-            info = await self.bot.qemu.info()
+            info = await self.bot.docker.info()
         except VPSRuntimeError as exc:
             await ctx.reply(embed=error_embed("Engine unavailable", str(exc)), mention_author=False)
             return
 
         counts = self.bot.store.counts()
         total = sum(counts.values())
-        embed = info_embed(
-            "📊 Engine status",
-            "Only what the bot manages — host hardware stays private.",
+        embed = info_embed("📊 Engine status", "Only what the bot manages — host hardware stays private.")
+        embed.add_field(name="Docker", value=f"`{info['version']}`", inline=True)
+        embed.add_field(
+            name="KVM",
+            value="✅ available" if info["kvm"] else "❌ /dev/kvm missing",
+            inline=True,
         )
-        embed.add_field(name="QEMU", value=f"`{info['version']}`", inline=False)
-        embed.add_field(name="KVM", value="✅ available" if info["kvm"] else "❌ /dev/kvm missing", inline=True)
-        embed.add_field(name="Accelerator", value=f"`{info['accel']}`", inline=True)
-        embed.add_field(name="Base images", value=str(info["images"]), inline=True)
+        embed.add_field(name="Containers", value=f"**{info['running']}** live", inline=True)
         embed.add_field(
             name="Fleet",
-            value=f"🟢 {counts.get('running', 0)} running\n"
-            f"🟠 {counts.get('suspended', 0)} suspended\n"
-            f"⚪ {counts.get('off', 0)} off\n`{progress_bar(counts.get('running', 0), total or 1)}`",
+            value=(
+                f"🟢 {counts.get('running', 0)} running\n"
+                f"🟠 {counts.get('suspended', 0)} suspended\n"
+                f"⚪ {counts.get('off', 0)} off\n"
+                f"`{progress_bar(counts.get('running', 0), total or 1)}`"
+            ),
             inline=True,
         )
         embed.add_field(
@@ -295,9 +294,33 @@ class Admin(commands.Cog):
             inline=True,
         )
         embed.add_field(
+            name="Standard spec",
+            value=self.bot.settings.spec_line,
+            inline=True,
+        )
+        embed.add_field(
             name="Bot uptime",
             value=human_delta(discord.utils.utcnow() - self.bot.started_at),
             inline=True,
+        )
+        await ctx.reply(embed=embed, mention_author=False)
+
+    # ----------------------------------------------------------------- images
+    @commands.command(name="images", aliases=["os", "distros"])
+    @commands.guild_only()
+    @is_staff()
+    async def images(self, ctx: commands.Context) -> None:
+        """Which OS images are configured, and whether they are pulled."""
+        status = await self.bot.docker.image_status()
+        lines = []
+        for key in DISTRO_ORDER:
+            distro = get_distro(key)
+            mark = "✅" if status.get(key) else "⬇️"
+            lines.append(f"{mark} {distro.emoji} **{distro.label}** · `{self.bot.settings.image_for(key)}`")
+        embed = info_embed(
+            "🧩 Operating system images",
+            truncate("\n".join(lines), 2000)
+            + "\n\n-# ✅ pulled · ⬇️ pulls on first deploy. Override with `IMAGE_<NAME>` in `.env`.",
         )
         await ctx.reply(embed=embed, mention_author=False)
 

@@ -20,40 +20,45 @@ from core.utils import parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
-# The three states a machine can be in from the bot's point of view.
 STATE_RUNNING = "running"
 STATE_SUSPENDED = "suspended"
 STATE_OFF = "off"
+STATE_INSTALLING = "installing"
 
 
 @dataclass
 class VPS:
-    """One deployed virtual machine."""
+    """One deployed virtual machine (one Docker container)."""
 
     name: str
     owner_id: int
-    ram: int  # megabytes handed to QEMU
+    ram: int  # megabytes handed to the VM
     cores: int
-    disk: int  # gigabytes, the size of the qcow2 disk
+    disk: int  # gigabytes
     renew: bool
     root_pass: str
     ssh_port: int = 0
     distro: str = DEFAULT_DISTRO
     node: str = "main"
+    container: str = ""
+    volume: str = ""
+    image: str = ""
+    hostname: str = ""
     created_at: str = ""
     expires_at: str | None = None
-    state: str = STATE_RUNNING
+    state: str = STATE_INSTALLING
     last_state: str = "unknown"
     suspended_at: str | None = None
     suspend_reason: str = ""
     exit_events: int = 0
-    state_dir: str = ""
-    disk_path: str = ""
+    restarts_seen: int = 0
     sshx_url: str | None = None
     sshx_url_at: str | None = None
+    sshx_installed: bool = False
 
+    # ------------------------------------------------------------ timestamps
     def created_dt(self):
         return parse_dt(self.created_at)
 
@@ -74,6 +79,10 @@ class VPS:
     def is_suspended(self) -> bool:
         return self.state == STATE_SUSPENDED
 
+    @property
+    def prompt(self) -> str:
+        return f"root@{self.hostname or self.name.lower()}:~#"
+
     def to_dict(self) -> dict[str, Any]:
         return {field: getattr(self, field) for field in self.__dataclass_fields__}
 
@@ -85,6 +94,8 @@ class VPS:
         if not payload.get("state"):
             payload["state"] = STATE_RUNNING
         payload.setdefault("root_pass", "")
+        if not payload.get("container"):
+            payload["container"] = payload.get("name", "")
         return cls(**payload)
 
 
@@ -145,13 +156,19 @@ class Store:
 
     # ------------------------------------------------------------------ read
     def get(self, name: str) -> VPS | None:
-        return self._vps.get(name)
+        return self._vps.get(name.upper()) or self._vps.get(name)
 
     def all(self) -> list[VPS]:
         return list(self._vps.values())
 
     def vps_for(self, owner_id: int) -> VPS | None:
         return next((vps for vps in self._vps.values() if vps.owner_id == owner_id), None)
+
+    def by_container(self, container: str) -> VPS | None:
+        return next((vps for vps in self._vps.values() if vps.container == container), None)
+
+    def used_ports(self) -> set[int]:
+        return {vps.ssh_port for vps in self._vps.values() if vps.ssh_port}
 
     def is_admin(self, user_id: int) -> bool:
         return int(user_id) in self._admins

@@ -7,15 +7,15 @@ from typing import TYPE_CHECKING, Optional
 
 import discord
 
-from core.distros import distro_label
-from core.qemu_manager import VPSRuntimeError
+from core.distros import distro_label, get_distro
+from core.docker_manager import VPSRuntimeError
 from core.store import VPS
 from core.utils import truncate, utcnow
 
 if TYPE_CHECKING:  # pragma: no cover
     from bot import MiracleVM
     from core.config import Settings
-    from core.qemu_manager import VMState
+    from core.docker_manager import VMState
 
 # ---------------------------------------------------------------------------
 # Brand
@@ -36,7 +36,7 @@ STATUS_STYLE: dict[str, tuple[str, str, int, str]] = {
         "🟢",
         "MACHINE ONLINE",
         COLOR_OK,
-        "Live and reachable. SSH in any time — the watchdog is guarding it.",
+        "Live and reachable. SSH or the browser terminal work right now.",
     ),
     "suspended": (
         "🟠",
@@ -54,19 +54,25 @@ STATUS_STYLE: dict[str, tuple[str, str, int, str]] = {
         "⚫",
         "NEEDS ATTENTION",
         COLOR_ERROR,
-        "The guest crashed or panicked. **RESTART** is the safe next step.",
+        "The machine crashed or is restart-looping. **RESTART** is the safe next step.",
     ),
     "stopped": (
         "⚪",
         "OFFLINE",
         COLOR_IDLE,
-        "No QEMU process is running for this machine. **RESUME** starts it.",
+        "No container is running for this machine. **RESUME** starts it.",
     ),
     "unknown": (
         "⚪",
         "UNKNOWN",
         COLOR_IDLE,
-        "The engine has not answered yet. Press the refresh button.",
+        "The engine has not answered yet. Press REFRESH.",
+    ),
+    "installing": (
+        "🔵",
+        "BUILDING",
+        COLOR_BRAND,
+        "The container is being created and the guest is booting for the first time.",
     ),
 }
 
@@ -79,7 +85,7 @@ def set_brand_icon(url: Optional[str]) -> None:
 
 def _brand(embed: discord.Embed, *, thumbnail: bool = True) -> discord.Embed:
     embed.set_author(name="MIRACLE VM1", icon_url=BRAND_ICON)
-    embed.set_footer(text="Miracle VM1 · QEMU/KVM · premium virtual machines")
+    embed.set_footer(text="Miracle VM1 · premium virtual machines · Docker + KVM")
     embed.timestamp = utcnow()
     if thumbnail and BRAND_ICON:
         embed.set_thumbnail(url=BRAND_ICON)
@@ -122,7 +128,7 @@ def ram_text(mb: int) -> str:
 
 
 def plan_line(vps: VPS) -> str:
-    return f"{ram_text(vps.ram)} · {vps.cores} vCPU · {vps.disk} GB NVMe"
+    return f"{ram_text(vps.ram)} · {vps.cores} vCPU · {vps.disk} GB SSD"
 
 
 def ssh_command(vps: VPS, settings: "Settings") -> str:
@@ -148,30 +154,25 @@ def renewal_text(vps: VPS) -> str:
 # ---------------------------------------------------------------------------
 def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") -> discord.Embed:
     runstate = getattr(state, "runstate", "unknown")
+    if vps.state == "installing":
+        runstate = "installing"
     icon, word, color, blurb = state_style(runstate)
-    memory = getattr(state, "memory_mb", 0)
-    pid = getattr(state, "pid", None)
+    status = getattr(state, "status", "unknown")
+    restarts = getattr(state, "restarts", 0)
 
+    distro = get_distro(vps.distro)
     embed = discord.Embed(title=f"✦  {vps.name}", color=color)
     embed.description = (
         f"# {icon} {word}\n"
-        f"**{distro_label(vps.distro)}** {DOT} QEMU/KVM {DOT} `{settings.node(vps.node).label}`\n"
+        f"**{distro.emoji} {distro.label}** {DOT} {distro.release} {DOT} "
+        f"`{settings.node(vps.node).label}`\n"
         f"{RULE}\n"
         f"{blurb}"
     )
 
     embed.add_field(
-        name="◈ Compute",
-        value=f"**{ram_text(vps.ram)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB NVMe",
-        inline=True,
-    )
-    embed.add_field(
-        name="◈ Live usage",
-        value=(
-            f"RAM `{progress_bar(memory, vps.ram, 8)}`\n"
-            f"Guest {ram_text(memory) if memory else '—'}\n"
-            f"Process `{pid if pid else '—'}`"
-        ),
+        name="◈ Specification",
+        value=f"**{ram_text(vps.ram)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB SSD",
         inline=True,
     )
     embed.add_field(
@@ -183,14 +184,18 @@ def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") ->
         ),
         inline=True,
     )
+    embed.add_field(
+        name="◈ Shell prompt",
+        value=f"```\n{vps.prompt}\n```",
+        inline=True,
+    )
 
     if vps.is_suspended:
-        reason = vps.suspend_reason or "Suspended"
         embed.add_field(
             name="🛡️ Protection",
             value=(
-                f"**Suspended** — {reason}\n"
-                f"since {_timestamp(vps.suspended_dt())} · "
+                f"**Suspended** — {vps.suspend_reason or 'frozen'}\n"
+                f"since {_timestamp(vps.suspended_dt())}\n"
                 f"{vps.exit_events} exit event(s) caught"
             ),
             inline=False,
@@ -200,7 +205,9 @@ def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") ->
             name="🛡️ Protection",
             value=(
                 "Exit detector **armed** — leaving the machine is turned into a suspend, "
-                f"never into data loss.\nEvents caught: **{vps.exit_events}**"
+                "never into data loss.\n"
+                f"Container `{status}` {DOT} restarts `{restarts}` {DOT} "
+                f"events **{vps.exit_events}**"
             ),
             inline=False,
         )
@@ -208,9 +215,15 @@ def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") ->
     if vps.sshx_url:
         embed.add_field(
             name="🖥️ Browser terminal",
+            value=f"[Open the sshx terminal]({vps.sshx_url})\nopened {_timestamp(vps.sshx_dt())}",
+            inline=False,
+        )
+    else:
+        embed.add_field(
+            name="🖥️ Browser terminal",
             value=(
-                f"[Open the sshx terminal]({vps.sshx_url})\n"
-                f"opened {_timestamp(vps.sshx_dt())}"
+                "sshx is installed automatically inside the guest — press **SSHX** for a "
+                "link, no SSH client needed."
             ),
             inline=False,
         )
@@ -218,7 +231,7 @@ def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") ->
     embed.add_field(name="📅 Created", value=_timestamp(vps.created_dt()), inline=True)
     embed.add_field(name="🔄 Renewal", value=renewal_text(vps), inline=True)
     embed.add_field(
-        name="🖥️ Quick connect",
+        name="⌨️ Quick connect",
         value=f"```sh\n{ssh_command(vps, settings)}\n```",
         inline=True,
     )
@@ -226,6 +239,7 @@ def vps_manage_embed(vps: VPS, state: "VMState | None", settings: "Settings") ->
 
 
 def credentials_embed(vps: VPS, settings: "Settings") -> discord.Embed:
+    distro = get_distro(vps.distro)
     embed = discord.Embed(
         title="🔐  Your machine credentials",
         description=(
@@ -250,8 +264,9 @@ def credentials_embed(vps: VPS, settings: "Settings") -> discord.Embed:
         ),
         inline=False,
     )
-    embed.add_field(name="Plan", value=plan_line(vps), inline=True)
-    embed.add_field(name="Image", value=distro_label(vps.distro), inline=True)
+    embed.add_field(name="Prompt", value=f"`{vps.prompt}`", inline=False)
+    embed.add_field(name="OS", value=f"{distro.emoji} {distro.label}", inline=True)
+    embed.add_field(name="Spec", value=plan_line(vps), inline=True)
     embed.add_field(name="Isolation", value="own kernel, own disk", inline=True)
     return _brand(embed)
 
@@ -269,28 +284,30 @@ def terminal_embed(vps: VPS, url: str) -> discord.Embed:
     embed.add_field(name="Open terminal", value=f"[sshx terminal]({url})\n`{url}`", inline=False)
     embed.add_field(
         name="What you get",
-        value="a full root shell in the guest, in your browser — no SSH client needed.",
+        value=f"a full root shell (`{vps.prompt}`) in your browser — no SSH client needed.",
         inline=False,
     )
     embed.add_field(
         name="Ending it",
-        value=f"press **TERMINAL** again for a fresh link, or run `>sshx {vps.name}` again.",
+        value="press **SSHX** again for a fresh link, or run `>sshx` again.",
         inline=False,
     )
     return _brand(embed)
 
 
 def vps_ready_embed(vps: VPS, settings: "Settings") -> discord.Embed:
+    distro = get_distro(vps.distro)
     embed = discord.Embed(
         title="✨  Your machine is ready",
         description=(
-            f"`{vps.name}` finished booting Debian 13 and accepts SSH.\n"
-            f"{RULE}"
+            f"`{vps.name}` finished booting **{distro.label}** and accepts SSH.\n"
+            f"{RULE}\n"
+            f"Your prompt is `{vps.prompt}`"
         ),
         color=COLOR_OK,
     )
-    embed.add_field(name="Plan", value=plan_line(vps), inline=True)
-    embed.add_field(name="Image", value=distro_label(vps.distro), inline=True)
+    embed.add_field(name="Spec", value=plan_line(vps), inline=True)
+    embed.add_field(name="OS", value=f"{distro.emoji} {distro.label}", inline=True)
     embed.add_field(name="Renewal", value=renewal_text(vps), inline=True)
     embed.add_field(
         name="Connect",
@@ -300,8 +317,8 @@ def vps_ready_embed(vps: VPS, settings: "Settings") -> discord.Embed:
     embed.add_field(
         name="Next",
         value=(
-            "`>manage` opens the control panel · `>ssh` resends the password · "
-            "`>suspend` / `>resume` freeze and thaw the machine."
+            "`>manage` opens the panel · `>ssh` resends the password · "
+            "`>sshx` opens a browser terminal · `>suspend` / `>resume` freeze and thaw it."
         ),
         inline=False,
     )
@@ -323,7 +340,7 @@ def suspended_embed(vps: VPS, reason: str, *, by_system: bool = True) -> discord
     embed.add_field(
         name="What happens now",
         value=(
-            "The machine stays frozen until it is resumed. Press **RESUME** on the panel "
+            "The machine stays frozen until it is resumed. Press **RESUME** on the panel " 
             "or run `>resume` and it continues exactly where it stopped."
         ),
         inline=False,
@@ -339,26 +356,33 @@ def create_prompt_embed(
     ram: int,
     cores: int,
     disk: int,
-    renew: bool,
-    limits: tuple[int, int, int] | None = None,
+    renew: bool = True,
 ) -> discord.Embed:
-    """The live summary of the `>create` wizard."""
+    """The `>create @user` summary: one spec, pick the OS, deploy."""
+    chosen = get_distro(distro)
     embed = discord.Embed(
         title="✦  New virtual machine",
         description=(
             f"Building for {member.mention}\n"
             f"{RULE}\n"
-            "**1** Node  ·  **2** Specs  ·  **3** Deploy\n"
+            f"**1** Pick the OS  ·  **2** Deploy\n"
             "-# QEMU/KVM · real kernel · own disk · root SSH access"
         ),
         color=COLOR_BRAND,
     )
-    embed.add_field(name="◈ Node", value=f"`{node}`", inline=True)
-    embed.add_field(name="◈ Image", value=f"**{distro_label(distro)}**", inline=True)
-    embed.add_field(name="◈ Owner", value=member.mention, inline=True)
     embed.add_field(
-        name="◈ Plan",
-        value=f"**{ram_text(ram)}** RAM\n**{cores}** vCPU\n**{disk}** GB NVMe",
+        name="◈ Specification",
+        value=f"**{ram_text(ram)}** RAM\n**{cores}** vCPU\n**{disk}** GB SSD",
+        inline=True,
+    )
+    embed.add_field(
+        name="◈ Selected OS",
+        value=f"{chosen.emoji} **{chosen.label}**\n{chosen.release}",
+        inline=True,
+    )
+    embed.add_field(
+        name="◈ Owner",
+        value=member.mention,
         inline=True,
     )
     embed.add_field(
@@ -367,20 +391,16 @@ def create_prompt_embed(
         inline=True,
     )
     embed.add_field(
+        name="◈ Access",
+        value="SSH + sshx browser\nterminal, installed for you",
+        inline=True,
+    )
+    embed.add_field(
         name="◈ Renewal",
         value="auto-renew **on**" if renew else "auto-renew **off**",
         inline=True,
     )
-    if limits is not None:
-        ram_max, cpu_max, disk_max = limits
-        embed.add_field(
-            name="◈ Limits",
-            value=(
-                f"up to **{ram_text(ram_max)}** RAM · **{cpu_max}** cores · "
-                f"**{disk_max} GB** disk"
-            ),
-            inline=False,
-        )
+    embed.set_footer(text="Choose an OS below · the name and password are generated randomly")
     return _brand(embed)
 
 
@@ -388,7 +408,8 @@ def delete_summary(vps_list: list[VPS]) -> str:
     if not vps_list:
         return "Nothing to delete."
     lines = [
-        f"• `{vps.name}` — <@{vps.owner_id}> ({ram_text(vps.ram)} / {vps.cores} vCPU / {vps.disk} GB)"
+        f"• `{vps.name}` — <@{vps.owner_id}> ({ram_text(vps.ram)} / {vps.cores} vCPU / "
+        f"{vps.disk} GB) · {distro_label(vps.distro)}"
         for vps in vps_list
     ]
     return truncate("\n".join(lines), 1800)
@@ -402,11 +423,7 @@ def _slug(name: str) -> str:
 
 
 class ManageView(discord.ui.View):
-    """The control panel: SSH / SUSPEND / RESUME / RESTART / REFRESH.
-
-    Custom ids are stable and the bot registers one view per stored machine at
-    startup, so the buttons keep working after a restart.
-    """
+    """The control panel: SSH / SSHX / SUSPEND / RESUME / RESTART / REFRESH."""
 
     def __init__(self, bot: "MiracleVM", vps_name: str, *, timeout: float | None = None) -> None:
         super().__init__(timeout=timeout)
@@ -437,7 +454,7 @@ class ManageView(discord.ui.View):
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             return
-        state = await self.bot.qemu.probe(vps)
+        state = await self.bot.docker.probe(vps)
         embed = vps_manage_embed(vps, state, self.bot.settings)
         try:
             await interaction.message.edit(embed=embed, view=self)
@@ -467,6 +484,33 @@ class ManageView(discord.ui.View):
             note = "Your DMs are closed — enable DMs from this server and press SSH again."
         await interaction.followup.send(note, ephemeral=True)
 
+    # ------------------------------------------------------------------ SSHX
+    @discord.ui.button(label="SSHX", emoji="🖥️", style=discord.ButtonStyle.primary, row=0)
+    async def sshx_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        vps = self.bot.store.get(self.vps_name)
+        if vps is None:
+            await interaction.followup.send("This machine no longer exists.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            "🖥️ Opening an sshx session inside the machine…", ephemeral=True
+        )
+        try:
+            url = await self.bot.docker.start_terminal(vps)
+        except VPSRuntimeError as exc:
+            await interaction.followup.send(
+                embed=error_embed("Terminal failed", str(exc)), ephemeral=True
+            )
+            return
+        await self.bot.store.update(vps.name, sshx_url=url, sshx_url_at=utcnow().isoformat())
+        vps.sshx_url = url
+        if await self._dm(interaction.user, terminal_embed(vps, url)):
+            note = "📬 Terminal link sent to your DMs."
+        else:
+            note = "Your DMs are closed — enable DMs from this server and press SSHX again."
+        await interaction.followup.send(note, ephemeral=True)
+        await self.refresh(interaction)
+
     # --------------------------------------------------------------- suspend
     @discord.ui.button(label="SUSPEND", emoji="⏸️", style=discord.ButtonStyle.danger, row=0)
     async def suspend_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -475,7 +519,13 @@ class ManageView(discord.ui.View):
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
-        await self.bot.qemu.suspend(vps)
+        try:
+            await self.bot.docker.suspend(vps)
+        except VPSRuntimeError as exc:
+            await interaction.followup.send(
+                embed=error_embed("Could not suspend", str(exc)), ephemeral=True
+            )
+            return
         await self.bot.store.update(
             vps.name,
             state="suspended",
@@ -496,42 +546,17 @@ class ManageView(discord.ui.View):
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
-        await self.bot.qemu.resume(vps)
-        await self.bot.store.update(
-            vps.name, state="running", suspend_reason="", suspended_at=None
-        )
-        await self.refresh(interaction)
-        await interaction.followup.send("▶️ Machine running again.", ephemeral=True)
-
-    # -------------------------------------------------------------- terminal
-    @discord.ui.button(label="TERMINAL", emoji="🖥️", style=discord.ButtonStyle.primary, row=1)
-    async def terminal_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        vps = self.bot.store.get(self.vps_name)
-        if vps is None:
-            await interaction.followup.send("This machine no longer exists.", ephemeral=True)
-            return
-        await interaction.followup.send(
-            "🖥️ Installing sshx inside the machine and opening a browser terminal…",
-            ephemeral=True,
-        )
         try:
-            url = await self.bot.qemu.start_terminal(vps)
+            await self.bot.docker.resume(vps)
         except VPSRuntimeError as exc:
             await interaction.followup.send(
-                embed=error_embed("Terminal failed", str(exc)), ephemeral=True
+                embed=error_embed("Could not resume", str(exc)), ephemeral=True
             )
             return
-        await self.bot.store.update(
-            vps.name, sshx_url=url, sshx_url_at=utcnow().isoformat()
-        )
-        vps.sshx_url = url
-        if await self._dm(interaction.user, terminal_embed(vps, url)):
-            note = "📬 Terminal link sent to your DMs."
-        else:
-            note = "Your DMs are closed — enable DMs from this server and press TERMINAL again."
-        await interaction.followup.send(note, ephemeral=True)
+        await self.bot.store.update(vps.name, state="running", suspend_reason="", suspended_at=None)
+        self.bot.schedule_recovery(vps.name)
         await self.refresh(interaction)
+        await interaction.followup.send("▶️ Machine running again.", ephemeral=True)
 
     # --------------------------------------------------------------- restart
     @discord.ui.button(label="RESTART", emoji="🔄", style=discord.ButtonStyle.primary, row=1)
@@ -541,8 +566,15 @@ class ManageView(discord.ui.View):
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
-        await self.bot.qemu.restart(vps)
+        try:
+            await self.bot.docker.restart(vps)
+        except VPSRuntimeError as exc:
+            await interaction.followup.send(
+                embed=error_embed("Could not restart", str(exc)), ephemeral=True
+            )
+            return
         await self.bot.store.update(vps.name, state="running", suspend_reason="", suspended_at=None)
+        self.bot.schedule_recovery(vps.name)
         await self.refresh(interaction)
         await interaction.followup.send("🔄 Machine restarted.", ephemeral=True)
 

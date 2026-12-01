@@ -1,13 +1,11 @@
-"""The one machine type Miracle VM1 deploys: Debian 13 on QEMU/KVM.
+"""The operating systems the bot can deploy.
 
-It is a real virtual machine booted by `qemu-system-x86_64` with hardware
-virtualisation (`/dev/kvm`), built as a qcow2 overlay on the official Debian 13
-cloud image.  Nothing about it comes from a third-party container recipe.
+Every image is a *QEMU-in-Docker* image from the `hopingboyz` collection: the
+container boots a real virtual machine, so inside the guest `free -h`, `df -h`
+and `neofetch` report the machine's own RAM, disk and CPU — never the host's.
 
-    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 8192 \\
-      -drive file=disk.qcow2,if=virtio -drive file=seed.iso,media=cdrom \\
-      -netdev user,hostfwd=tcp::22001-:22 -device virtio-net-pci \\
-      -display none -qmp unix:qmp.sock -no-shutdown -daemonize
+Image names are defaults only.  Set `IMAGE_UBUNTU2404=...` (and friends) in
+`.env` to point at a different tag without touching the code.
 """
 
 from __future__ import annotations
@@ -17,54 +15,69 @@ from dataclasses import dataclass
 
 @dataclass(frozen=True)
 class Distro:
-    id: str
+    key: str
     label: str
+    image: str
     brand_name: str
     brand_version: str
-    image_name: str
-    mirrors: tuple[str, ...]
-    guest_ssh_port: int = 22  # sshd inside the guest
+    release: str  # human text used in embeds
+    emoji: str
+
+    @property
+    def short(self) -> str:
+        return f"{self.brand_name} {self.brand_version}"
 
 
-DEBIAN13 = Distro(
-    id="debian-13",
-    label="Debian 13 (KVM)",
-    brand_name="Debian",
-    brand_version="13",
-    image_name="debian-13-genericcloud-amd64.qcow2",
-    mirrors=(
-        "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
-        "https://cdimage.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
-        "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2",
+DISTROS: dict[str, Distro] = {
+    "ubuntu2204": Distro(
+        key="ubuntu2204",
+        label="Ubuntu 22.04 LTS",
+        image="hopingboyz/ubuntu22.04",
+        brand_name="Ubuntu",
+        brand_version="22.04",
+        release="Jammy Jellyfish",
+        emoji="🟠",
     ),
-)
+    "ubuntu2404": Distro(
+        key="ubuntu2404",
+        label="Ubuntu 24.04 LTS",
+        image="hopingboyz/ubuntu",
+        brand_name="Ubuntu",
+        brand_version="24.04",
+        release="Noble Numbat",
+        emoji="🟤",
+    ),
+    "debian12": Distro(
+        key="debian12",
+        label="Debian 12",
+        image="hopingboyz/debain12",
+        brand_name="Debian",
+        brand_version="12",
+        release="Bookworm",
+        emoji="🔴",
+    ),
+    "debian13": Distro(
+        key="debian13",
+        label="Debian 13",
+        image="hopingboyz/debian13vm",
+        brand_name="Debian",
+        brand_version="13",
+        release="Trixie",
+        emoji="🟥",
+    ),
+}
 
-DISTROS: tuple[Distro, ...] = (DEBIAN13,)
-
-BY_ID: dict[str, Distro] = {distro.id: distro for distro in DISTROS}
-DEFAULT_DISTRO = DEBIAN13.id
+DEFAULT_DISTRO = "debian13"
+DISTRO_ORDER = ("ubuntu2204", "ubuntu2404", "debian12", "debian13")
 
 
-def get_distro(distro_id: str) -> Distro:
-    return BY_ID.get(distro_id, DEBIAN13)
+def get_distro(key: str | None) -> Distro:
+    return DISTROS.get((key or "").strip().lower(), DISTROS[DEFAULT_DISTRO])
 
 
-def distro_label(distro_id: str) -> str:
-    return get_distro(distro_id).label
+def distro_label(key: str | None) -> str:
+    return get_distro(key).label
 
 
-def image_name(distro_id: str) -> str:
-    """File name of the cloud image this machine boots from."""
-    return get_distro(distro_id).image_name
-
-
-__all__ = [
-    "BY_ID",
-    "DEBIAN13",
-    "DEFAULT_DISTRO",
-    "DISTROS",
-    "Distro",
-    "distro_label",
-    "get_distro",
-    "image_name",
-]
+def distro_choices() -> list[Distro]:
+    return [DISTROS[key] for key in DISTRO_ORDER]

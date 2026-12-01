@@ -1,13 +1,15 @@
-"""Miracle VM1 — a Discord front end for QEMU/KVM virtual machines.
+"""Miracle VM1 — a Discord front end for Docker-managed KVM virtual machines.
 
-Every machine is Debian 13 booted by `qemu-system-x86_64` on real hardware
-virtualisation (`/dev/kvm`).  The bot runs directly on the host: it owns the
-machine images, the qcow2 disks and the QMP control sockets, so it can suspend
-and resume machines without a container runtime in the way.
+Every machine is one container built from a QEMU-in-Docker image, so the guest
+has its own kernel, disk, RAM and CPU (and `free -h` / `df -h` / `neofetch`
+report *its* specs, never the host's).  The bot talks to Docker on the host,
+reaches into the guest over SSH for `sshx`, and watches every container so a
+power-off inside the VM becomes a suspend instead of data loss.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sys
 
@@ -15,7 +17,7 @@ import discord
 from discord.ext import commands
 
 from core.config import Settings
-from core.qemu_manager import QemuManager, VPSRuntimeError
+from core.docker_manager import DockerManager, VPSRuntimeError
 from core.store import Store, VPS
 from core.ui import ManageView, error_embed, set_brand_icon
 from core.utils import utcnow
@@ -40,16 +42,17 @@ class MiracleVM(commands.Bot):
         )
         self.settings = settings
         self.store = Store(settings.data_dir / "data.json")
-        self.qemu = QemuManager(settings)
+        self.docker = DockerManager(settings)
         self.started_at = utcnow()
         self.engine_version = "unavailable"
+        self._recovery: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------- lifecycle
     async def setup_hook(self) -> None:
         await self.store.load()
-        self.engine_version = await self.qemu.version()
-        log.info("QEMU engine: %s", self.engine_version)
-        for problem in await self.qemu.diagnose():
+        self.engine_version = await self.docker.version()
+        log.info("Docker engine: %s", self.engine_version)
+        for problem in await self.docker.diagnose():
             log.warning("Engine problem: %s", problem)
 
         for extension in EXTENSIONS:
@@ -72,10 +75,15 @@ class MiracleVM(commands.Bot):
         log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
         if user is not None:
             set_brand_icon(user.display_avatar.url)
+        # A host reboot stops nothing (the container restarts itself), but the
+        # guest still needs its hostname and sshx again.
+        for vps in self.store.all():
+            if vps.state == "running":
+                self.schedule_recovery(vps.name)
         try:
             await self.change_presence(
                 activity=discord.Activity(
-                    type=discord.ActivityType.watching, name="the machine fleet"
+                    type=discord.ActivityType.watching, name="the machine fleet · >help"
                 )
             )
         except discord.HTTPException:
@@ -87,6 +95,23 @@ class MiracleVM(commands.Bot):
 
     def can_manage(self, user: discord.abc.User, vps: VPS) -> bool:
         return user.id == vps.owner_id or self.is_staff(user)
+
+    def schedule_recovery(self, name: str) -> None:
+        """After a boot/resume, restore hostname + sshx once SSH is up."""
+        task = asyncio.create_task(self._recover(name))
+        self._recovery.add(task)
+        task.add_done_callback(self._recovery.discard)
+
+    async def _recover(self, name: str) -> None:
+        from core.provisioning import provision_vps
+
+        vps = self.store.get(name)
+        if vps is None:
+            return
+        try:
+            await provision_vps(self, vps, notify=False)
+        except Exception:  # noqa: BLE001 - recovery is best effort
+            log.warning("Guest recovery failed for %s", name, exc_info=True)
 
     # ---------------------------------------------------------------- errors
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
@@ -113,8 +138,7 @@ class MiracleVM(commands.Bot):
         ):
             await ctx.reply(
                 embed=error_embed(
-                    "Bad command",
-                    f"{error}\nUse `{ctx.prefix}help` to see the syntax.",
+                    "Bad command", f"{error}\nUse `{ctx.prefix}help` to see the syntax."
                 ),
                 mention_author=False,
             )
@@ -149,8 +173,6 @@ def main() -> None:
 
     logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
     settings.data_dir.mkdir(parents=True, exist_ok=True)
-    settings.vm_dir.mkdir(parents=True, exist_ok=True)
-    settings.image_dir.mkdir(parents=True, exist_ok=True)
 
     bot = MiracleVM(settings)
     try:
