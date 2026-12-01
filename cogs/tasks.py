@@ -1,4 +1,11 @@
-"""Background work: renewals and expiry handling."""
+"""Background work: the exit detector (watchdog) and renewals.
+
+The watchdog is the requested protection: if a machine stops running while the
+bot believes it should be running — the guest was powered off from inside, the
+QEMU process was killed, the guest panicked — the machine is **suspended**
+instead of being left dead, and everybody involved is told.  It can then be
+resumed with the RESUME button or `>resume`.
+"""
 
 from __future__ import annotations
 
@@ -8,39 +15,119 @@ from datetime import timedelta
 import discord
 from discord.ext import commands, tasks
 
-from core.docker_manager import VPSRuntimeError
-from core.store import VPS
-from core.ui import error_embed, info_embed
+from core.qemu_manager import VPSRuntimeError
+from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
+from core.ui import error_embed, info_embed, suspended_embed
 from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle.tasks")
 
+# Why a machine that should be running is not running any more.
+EXIT_REASONS = {
+    "shutdown": "the guest was powered off from inside (shutdown, halt or poweroff)",
+    "stopped": "the QEMU process disappeared",
+    "crashed": "the guest crashed or panicked",
+    "suspended": "the machine was paused outside the panel",
+}
 
-class Renewals(commands.Cog):
-    """Keeps expiry dates honest and stops machines that ran out."""
+# A machine that was just deployed needs a moment before it counts as "down".
+GRACE_SECONDS = 180
+
+
+class Protection(commands.Cog):
+    """Keeps expiry dates honest and watches every machine for exit attempts."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._notified: set[tuple[str, str]] = set()
+        self.watch_loop.start()
         self.renew_loop.start()
 
     def cog_unload(self) -> None:
+        self.watch_loop.cancel()
         self.renew_loop.cancel()
+
+    # ------------------------------------------------------------ exit watch
+    @tasks.loop(seconds=20)
+    async def watch_loop(self) -> None:
+        await self._watch_tick()
+
+    @watch_loop.before_loop
+    async def _wait_ready(self) -> None:
+        await self.bot.wait_until_ready()
+        interval = self.bot.settings.watch_interval
+        self.watch_loop.change_interval(seconds=interval)
+
+    @watch_loop.error
+    async def _watch_error(self, error: Exception) -> None:
+        log.error("Watchdog crashed: %s", error, exc_info=error)
+
+    async def _watch_tick(self) -> None:
+        if not self.bot.settings.suspend_on_exit:
+            return
+        now = utcnow()
+        for vps in self.bot.store.all():
+            if vps.state != STATE_RUNNING:
+                continue
+            created = vps.created_dt()
+            if created is not None and (now - created).total_seconds() < GRACE_SECONDS:
+                continue
+            state = await self.bot.qemu.probe(vps)
+            reason = EXIT_REASONS.get(state.runstate)
+            if reason is None:
+                continue
+            await self._suspend(vps, reason)
+
+    async def _suspend(self, vps: VPS, reason: str) -> None:
+        try:
+            await self.bot.qemu.suspend(vps)
+        except VPSRuntimeError:
+            log.warning("Could not freeze %s before suspending it", vps.name, exc_info=True)
+        await self.bot.store.update(
+            vps.name,
+            state=STATE_SUSPENDED,
+            suspend_reason=reason,
+            suspended_at=iso(utcnow()),
+            exit_events=vps.exit_events + 1,
+            last_state="suspended",
+        )
+        log.warning("Exit detected on %s (%s) — suspended", vps.name, reason)
+        await self._alert(vps, reason)
+
+    async def _alert(self, vps: VPS, reason: str) -> None:
+        embed = suspended_embed(vps, reason)
+        try:
+            owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
+            await owner.send(embed=embed)
+        except (discord.HTTPException, AttributeError):
+            log.info("Could not notify owner %s about the suspension of %s", vps.owner_id, vps.name)
+
+        channel_id = self.bot.settings.alert_channel
+        if channel_id:
+            channel = self.bot.get_channel(channel_id)
+            if channel is not None:
+                try:
+                    await channel.send(
+                        content=f"<@{vps.owner_id}> — exit detector triggered",
+                        embed=embed,
+                    )
+                except discord.HTTPException:
+                    pass
 
     # ------------------------------------------------------------- renewals
     @tasks.loop(minutes=30)
     async def renew_loop(self) -> None:
-        await self._tick()
+        await self._renew_tick()
 
     @renew_loop.before_loop
-    async def _wait_until_ready(self) -> None:
+    async def _wait_renew(self) -> None:
         await self.bot.wait_until_ready()
 
     @renew_loop.error
-    async def _on_error(self, error: Exception) -> None:
+    async def _renew_error(self, error: Exception) -> None:
         log.error("Renewal loop crashed: %s", error, exc_info=error)
 
-    async def _tick(self) -> None:
+    async def _renew_tick(self) -> None:
         settings = self.bot.settings
         ttl_days = settings.vps_ttl_days
         now = utcnow()
@@ -67,15 +154,16 @@ class Renewals(commands.Cog):
                     continue
                 self._notified.add(key)
                 try:
-                    await self.bot.docker.stop(vps.name, vps.node)
+                    await self.bot.qemu.stop(vps)
                 except VPSRuntimeError:
-                    log.warning("Could not stop expired VM %s", vps.name, exc_info=True)
+                    log.warning("Could not stop expired machine %s", vps.name, exc_info=True)
+                await self.bot.store.update(vps.name, state="off")
                 await self._notify(
                     vps,
                     error_embed(
-                        "Your VM expired",
-                        f"`{vps.name}` reached its expiry date and was stopped. "
-                        "The disk is kept. Ask staff to run the renew command to bring it back.",
+                        "Your machine expired",
+                        f"`{vps.name}` reached its expiry date and was powered off. "
+                        "The disk is kept. Ask staff to renew it to bring it back.",
                     ),
                 )
             elif remaining <= timedelta(days=3):
@@ -86,7 +174,7 @@ class Renewals(commands.Cog):
                 await self._notify(
                     vps,
                     info_embed(
-                        "Your VM expires soon",
+                        "Your machine expires soon",
                         f"`{vps.name}` expires <t:{int(expires.timestamp())}:R>. "
                         "Ask staff to enable auto-renew if you want to keep it.",
                     ),
@@ -101,4 +189,4 @@ class Renewals(commands.Cog):
 
 
 async def setup(bot: commands.Bot) -> None:
-    await bot.add_cog(Renewals(bot))
+    await bot.add_cog(Protection(bot))

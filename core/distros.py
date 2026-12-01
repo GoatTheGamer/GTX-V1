@@ -1,16 +1,13 @@
-"""The software a customer can deploy.
+"""The one machine type Miracle VM1 deploys: Debian 13 on QEMU/KVM.
 
-There is exactly one: **Debian 13 (KVM)**.  It is a real hardware-virtualised
-machine, not a container pretending to be one — the image boots QEMU with
-`/dev/kvm`, gives it its own disk, and exposes the console through noVNC on
-port 6080.
+It is a real virtual machine booted by `qemu-system-x86_64` with hardware
+virtualisation (`/dev/kvm`), built as a qcow2 overlay on the official Debian 13
+cloud image.  Nothing about it comes from a third-party container recipe.
 
-The image is the public one from the deployment recipe:
-
-    docker run -d --device /dev/kvm -p 6080:6080 -p 2026:2222 -p 8006:8006 \\
-      -v debian13_data:/vm -e RAM=8192 -e CPU=4 -e DISK=64 \\
-      -e ROOT_PASS=... -e VNC_PASS=... \\
-      -e BRAND_NAME="Debian" -e BRAND_VERSION="13" hopingboyz/debian13vm
+    qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 8192 \\
+      -drive file=disk.qcow2,if=virtio -drive file=seed.iso,media=cdrom \\
+      -netdev user,hostfwd=tcp::22001-:22 -device virtio-net-pci \\
+      -display none -qmp unix:qmp.sock -no-shutdown -daemonize
 """
 
 from __future__ import annotations
@@ -22,20 +19,24 @@ from dataclasses import dataclass
 class Distro:
     id: str
     label: str
-    image: str
     brand_name: str
     brand_version: str
-    ssh_port: int = 2222  # the VM's sshd, as published inside the container
-    vnc_port: int = 6080  # noVNC console inside the container
-    web_port: int = 8006  # the image's own web panel
+    image_name: str
+    mirrors: tuple[str, ...]
+    guest_ssh_port: int = 22  # sshd inside the guest
 
 
 DEBIAN13 = Distro(
     id="debian-13",
     label="Debian 13 (KVM)",
-    image="hopingboyz/debian13vm",
     brand_name="Debian",
     brand_version="13",
+    image_name="debian-13-genericcloud-amd64.qcow2",
+    mirrors=(
+        "https://cloud.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
+        "https://cdimage.debian.org/images/cloud/trixie/latest/debian-13-genericcloud-amd64.qcow2",
+        "https://cloud.debian.org/images/cloud/trixie/daily/latest/debian-13-genericcloud-amd64-daily.qcow2",
+    ),
 )
 
 DISTROS: tuple[Distro, ...] = (DEBIAN13,)
@@ -52,13 +53,9 @@ def distro_label(distro_id: str) -> str:
     return get_distro(distro_id).label
 
 
-def image_ref(distro_id: str) -> str:
-    """The Docker image a VPS of this software runs."""
-    return get_distro(distro_id).image
-
-
-# Kept for older callers/bookmarks: the image is no longer built locally.
-image_tag = image_ref
+def image_name(distro_id: str) -> str:
+    """File name of the cloud image this machine boots from."""
+    return get_distro(distro_id).image_name
 
 
 __all__ = [
@@ -69,6 +66,5 @@ __all__ = [
     "Distro",
     "distro_label",
     "get_distro",
-    "image_ref",
-    "image_tag",
+    "image_name",
 ]

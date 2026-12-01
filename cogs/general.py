@@ -5,7 +5,7 @@ from __future__ import annotations
 import discord
 from discord.ext import commands
 
-from core.ui import DIVIDER, info_embed, progress_bar
+from core.ui import RULE, info_embed, progress_bar
 from core.utils import human_delta
 
 
@@ -24,21 +24,24 @@ class General(commands.Cog):
 
     @commands.command(name="uptime", aliases=["up"])
     async def uptime(self, ctx: commands.Context) -> None:
-        embed = info_embed("⏱️ Uptime", f"How long Miracle VM1 has been running.\n{DIVIDER}")
-        embed.add_field(name="🤖 Bot", value=human_delta(discord.utils.utcnow() - self.bot.started_at), inline=True)
-        embed.add_field(name="🐳 Docker", value=f"`v{self.bot.docker_version}`", inline=True)
+        embed = info_embed("⏱️ Uptime", f"How long Miracle VM1 has been running.\n{RULE}")
+        embed.add_field(
+            name="🤖 Bot",
+            value=human_delta(discord.utils.utcnow() - self.bot.started_at),
+            inline=True,
+        )
+        embed.add_field(name="🖥️ QEMU", value=f"`{self.bot.engine_version}`", inline=True)
         embed.add_field(name="⌨️ Prefix", value=f"`{self.bot.settings.prefix}`", inline=True)
 
         vps_list = self.bot.store.all()
         if vps_list:
-            running = 0
-            for vps in vps_list:
-                if await self.bot.docker.status(vps.name, vps.node) == "running":
-                    running += 1
-            bar = progress_bar(running, len(vps_list))
+            counts = self.bot.store.counts()
             embed.add_field(
-                name="🖥️ Fleet",
-                value=f"{running} running / {len(vps_list)} deployed\n`{bar}`",
+                name="🛰️ Fleet",
+                value=(
+                    f"{counts.get('running', 0)} running / {counts.get('suspended', 0)} suspended / "
+                    f"{len(vps_list)} deployed\n`{progress_bar(counts.get('running', 0), len(vps_list))}`"
+                ),
                 inline=False,
             )
         await ctx.reply(embed=embed, mention_author=False)
@@ -47,21 +50,24 @@ class General(commands.Cog):
     async def help_command(self, ctx: commands.Context) -> None:
         prefix = ctx.prefix
         embed = discord.Embed(
-            title="🖥️ Miracle VM1",
+            title="✦ Miracle VM1",
             description=(
-                f"Premium KVM virtual machines, controlled from Discord.\n{DIVIDER}\n"
+                "Premium KVM virtual machines, controlled from Discord.\n"
+                f"{RULE}\n"
                 f"Prefix `{prefix}` • `<>` required • `[]` optional\n"
                 "-# Credentials and links are only ever sent by DM."
             ),
-            color=0x6C5CE7,
+            color=0x8B5CF6,
         )
         embed.add_field(
-            name="🎛️ Your VM",
+            name="🎛️ Your machine",
             value=(
                 f"`{prefix}manage [@user]` — control panel with buttons\n"
-                f"`{prefix}myvps` — quick status of your VM\n"
-                f"`{prefix}vnc [@user]` — public VNC console link in DM\n"
-                f"`{prefix}ssh [@user]` — SSH + VNC credentials in DM\n"
+                f"`{prefix}myvps` — quick status\n"
+                f"`{prefix}ssh [@user]` — SSH credentials in DM\n"
+                f"`{prefix}sshx [@user]` — browser terminal (sshx) link in DM\n"
+                f"`{prefix}suspend [@user]` — freeze it in place (memory kept)\n"
+                f"`{prefix}resume [@user]` — continue a suspended machine\n"
                 f"`{prefix}start` / `{prefix}stop` / `{prefix}restart` — power actions"
             ),
             inline=False,
@@ -70,11 +76,11 @@ class General(commands.Cog):
             name="🛡️ Staff",
             value=(
                 f"`{prefix}create @user` — deployment wizard (node → specs → deploy)\n"
-                f"`{prefix}reinstall @user` — wipe a VM and rebuild it fresh\n"
-                f"`{prefix}repair [@user]` — check a VM and rebuild its console tunnel\n"
-                f"`{prefix}delete vps @user|all` — delete one VM or everything\n"
+                f"`{prefix}reinstall @user` — wipe a machine and rebuild it fresh\n"
+                f"`{prefix}repair [@user]` — resume/boot a machine and check SSH\n"
+                f"`{prefix}delete vps @user|all` — delete one machine or everything\n"
                 f"`{prefix}renew @user <y|n>` — toggle auto-renew, reset the timer\n"
-                f"`{prefix}vpslist` — every VM with live status"
+                f"`{prefix}vpslist` — every machine with live state"
             ),
             inline=False,
         )
@@ -84,22 +90,28 @@ class General(commands.Cog):
                 f"`{prefix}admin add @user` — grant staff access\n"
                 f"`{prefix}admin remove @user` — revoke staff access\n"
                 f"`{prefix}admin list` — current staff\n"
-                f"`{prefix}stats` — engine status"
+                f"`{prefix}stats` — QEMU engine and fleet status"
             ),
             inline=False,
         )
         embed.add_field(
-            name="✨ Extras",
-            value=f"`{prefix}help` • `{prefix}ping` • `{prefix}uptime`",
+            name="🛡️ Exit detector",
+            value=(
+                "Every machine is watched. If it is powered off from inside, killed or "
+                "crashes, the bot **suspends** it instead of losing it — then you can resume it."
+            ),
             inline=False,
         )
         embed.add_field(
             name="🔘 Panel buttons",
-            value="**VNC** console link • **SSH** credentials • **START / STOP / RESTART**",
+            value=(
+                "**SSH** credentials • **SUSPEND** • **RESUME** • **TERMINAL** (sshx) • "
+                "**RESTART** • **REFRESH**"
+            ),
             inline=False,
         )
         embed.set_author(name="Miracle VM1")
-        embed.set_footer(text="Miracle VM1 • Premium VPS")
+        embed.set_footer(text="Miracle VM1 • QEMU/KVM • premium virtual machines")
         await ctx.reply(embed=embed, mention_author=False)
 
 

@@ -54,15 +54,13 @@ def _env_optional_int(name: str) -> int | None:
 
 @dataclass(frozen=True)
 class Node:
-    """One Docker endpoint the bot can deploy to.
+    """One physical host the bot deploys on.
 
-    `name` is what the create menu shows, `url` is an optional Docker endpoint
-    (unix:///var/run/docker.sock, tcp://10.0.0.5:2375, ssh://...).  Without a
-    url the bot uses the daemon it is mounted onto.
+    The bot manages the machine it runs on, so a node is only a label shown in
+    the wizard (`main`, `node-2`, ...).
     """
 
     name: str
-    url: str | None = None
 
     @property
     def label(self) -> str:
@@ -76,16 +74,11 @@ def _parse_nodes(raw: str) -> tuple[Node, ...]:
         item = chunk.strip()
         if not item:
             continue
-        if "=" in item:
-            name, url = item.split("=", 1)
-            name = name.strip().lower()
-            url = url.strip() or None
-        else:
-            name, url = item.lower(), None
+        name = item.split("=", 1)[0].strip().lower()
         if not name or name in seen:
             continue
         seen.add(name)
-        nodes.append(Node(name=name, url=url))
+        nodes.append(Node(name=name))
     if not nodes:
         nodes.append(Node("main"))
     return tuple(nodes)
@@ -100,6 +93,11 @@ class Settings:
     prefix: str
     public_host: str
     data_dir: Path
+    vm_dir: Path
+    image_dir: Path
+    qemu_bin: str
+    qemu_img_bin: str
+    qemu_accel: str
     log_level: str
     vps_ttl_days: int
     ram_min: int
@@ -109,13 +107,13 @@ class Settings:
     disk_min: int
     disk_max: int
     ssh_port_base: int
-    vnc_port_base: int
-    web_port_base: int
     port_span: int
+    watch_interval: int
+    suspend_on_exit: bool
+    alert_channel: int | None
     guild_id: int | None
     nodes: tuple[Node, ...]
     default_distro: str
-    tunnel_url_ttl: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -142,6 +140,11 @@ class Settings:
             prefix=_env("PREFIX", ">") or ">",
             public_host=_env("PUBLIC_HOST", ""),
             data_dir=Path(_env("DATA_DIR", "data")).expanduser(),
+            vm_dir=Path(_env("VM_DIR", "/var/lib/miracle/vms")).expanduser(),
+            image_dir=Path(_env("IMAGE_DIR", "/var/lib/miracle/images")).expanduser(),
+            qemu_bin=_env("QEMU_BIN", "qemu-system-x86_64") or "qemu-system-x86_64",
+            qemu_img_bin=_env("QEMU_IMG_BIN", "qemu-img") or "qemu-img",
+            qemu_accel=_env("QEMU_ACCEL", "kvm") or "kvm",
             log_level=_env("LOG_LEVEL", "INFO").upper(),
             vps_ttl_days=max(1, _env_int("VPS_TTL_DAYS", 30)),
             ram_min=ram_min,
@@ -151,13 +154,13 @@ class Settings:
             disk_min=disk_min,
             disk_max=disk_max,
             ssh_port_base=_env_int("SSH_PORT_BASE", 22000),
-            vnc_port_base=_env_int("VNC_PORT_BASE", 32000),
-            web_port_base=_env_int("WEB_PORT_BASE", 34000),
             port_span=max(10, _env_int("PORT_SPAN", 1000)),
+            watch_interval=max(5, _env_int("WATCH_INTERVAL", 20)),
+            suspend_on_exit=_env_bool("SUSPEND_ON_EXIT", True),
+            alert_channel=_env_optional_int("ALERT_CHANNEL_ID"),
             guild_id=_env_optional_int("GUILD_ID"),
             nodes=_parse_nodes(_env("NODES", "main")),
             default_distro=_env("DEFAULT_DISTRO", DEFAULT_DISTRO),
-            tunnel_url_ttl=max(5, _env_int("TUNNEL_URL_TTL_MIN", 720)),
         )
 
     @property

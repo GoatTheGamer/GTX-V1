@@ -1,4 +1,4 @@
-"""Tiny JSON store for VPS records and the admin list.
+"""Tiny JSON store for VM records and the admin list.
 
 The bot is a single process, so an in-memory dict guarded by an asyncio lock
 plus an atomic JSON file is plenty (and survives restarts).  Secrets stay in
@@ -16,11 +16,16 @@ from pathlib import Path
 from typing import Any
 
 from core.distros import DEFAULT_DISTRO
-from core.utils import iso, parse_dt, utcnow
+from core.utils import parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 5
+
+# The three states a machine can be in from the bot's point of view.
+STATE_RUNNING = "running"
+STATE_SUSPENDED = "suspended"
+STATE_OFF = "off"
 
 
 @dataclass
@@ -29,24 +34,25 @@ class VPS:
 
     name: str
     owner_id: int
-    ram: int  # megabytes, exactly what the guest gets
+    ram: int  # megabytes handed to QEMU
     cores: int
-    disk: int  # gigabytes, the size of the VM's own disk
+    disk: int  # gigabytes, the size of the qcow2 disk
     renew: bool
     root_pass: str
-    vnc_pass: str
     ssh_port: int = 0
-    vnc_port: int = 0
-    web_port: int = 0
     distro: str = DEFAULT_DISTRO
     node: str = "main"
-    image: str = ""
-    volume: str = ""
     created_at: str = ""
     expires_at: str | None = None
-    vnc_url: str | None = None
-    vnc_url_at: str | None = None
+    state: str = STATE_RUNNING
     last_state: str = "unknown"
+    suspended_at: str | None = None
+    suspend_reason: str = ""
+    exit_events: int = 0
+    state_dir: str = ""
+    disk_path: str = ""
+    sshx_url: str | None = None
+    sshx_url_at: str | None = None
 
     def created_dt(self):
         return parse_dt(self.created_at)
@@ -54,9 +60,19 @@ class VPS:
     def expires_dt(self):
         return parse_dt(self.expires_at)
 
+    def suspended_dt(self):
+        return parse_dt(self.suspended_at)
+
+    def sshx_dt(self):
+        return parse_dt(self.sshx_url_at)
+
     def is_expired(self) -> bool:
         expires = self.expires_dt()
         return bool(expires and expires <= utcnow())
+
+    @property
+    def is_suspended(self) -> bool:
+        return self.state == STATE_SUSPENDED
 
     def to_dict(self) -> dict[str, Any]:
         return {field: getattr(self, field) for field in self.__dataclass_fields__}
@@ -65,7 +81,10 @@ class VPS:
     def from_dict(cls, data: dict[str, Any]) -> "VPS":
         known = set(cls.__dataclass_fields__)
         payload = {key: value for key, value in data.items() if key in known}
-        payload.setdefault("vnc_pass", "")
+        payload.setdefault("state", STATE_RUNNING)
+        if not payload.get("state"):
+            payload["state"] = STATE_RUNNING
+        payload.setdefault("root_pass", "")
         return cls(**payload)
 
 
@@ -100,7 +119,7 @@ class Store:
                 continue
             self._vps[vps.name] = vps
         self._admins = {int(value) for value in data.get("admins", []) or [] if str(value).isdigit()}
-        log.info("Loaded %d VPS record(s) and %d admin(s)", len(self._vps), len(self._admins))
+        log.info("Loaded %d VM record(s) and %d admin(s)", len(self._vps), len(self._admins))
 
     async def save(self) -> None:
         async with self._lock:
@@ -116,6 +135,10 @@ class Store:
         def _write() -> None:
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
             tmp.write_text(json.dumps(payload, indent=2), "utf-8")
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
             os.replace(tmp, self.path)
 
         await asyncio.to_thread(_write)
@@ -135,6 +158,12 @@ class Store:
 
     def admins(self) -> list[int]:
         return sorted(self._admins)
+
+    def counts(self) -> dict[str, int]:
+        counts = {STATE_RUNNING: 0, STATE_SUSPENDED: 0, STATE_OFF: 0}
+        for vps in self._vps.values():
+            counts[vps.state] = counts.get(vps.state, 0) + 1
+        return counts
 
     # ----------------------------------------------------------------- write
     async def add(self, vps: VPS) -> None:

@@ -1,10 +1,9 @@
 """The "make sure it really came up" routine shared by create, reinstall and
 `>repair`.
 
-Every VM is deployed by the same image, so there is nothing to install inside
-it: the container applies the root password and the VNC password itself.  All
-this module does is watch the machine until it is running, remember its state
-and (optionally) tell the owner it is ready.
+A machine is ready when QEMU reports the guest as running and its SSH port
+answers.  Nothing is installed inside the guest: cloud-init applies the root
+password and enables SSH on the first boot.
 """
 
 from __future__ import annotations
@@ -24,13 +23,14 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger("miracle.provision")
 
-BOOT_TIMEOUT = 90.0
+BOOT_TIMEOUT = 120.0
 
 
 @dataclass
 class ProvisionResult:
     running: bool = False
-    status: str = "unknown"
+    runstate: str = "unknown"
+    ssh_ready: bool = False
     errors: list[str] = field(default_factory=list)
 
     @property
@@ -51,25 +51,34 @@ async def notify_owner(bot: "MiracleVM", vps: VPS, embed: discord.Embed) -> bool
 async def wait_running(
     bot: "MiracleVM", vps: VPS, *, timeout: float = BOOT_TIMEOUT
 ) -> ProvisionResult:
-    """Poll the container until Docker reports it running."""
+    """Poll QEMU and the SSH port until the machine is reachable."""
     result = ProvisionResult()
     elapsed = 0.0
     while elapsed < timeout:
-        status = await bot.docker.status(vps.name, vps.node)
-        result.status = status
-        if status == "running":
+        state = await bot.qemu.probe(vps)
+        result.runstate = state.runstate
+        if state.runstate == "running":
             result.running = True
-            break
-        if status in {"missing", "dead"}:
+            if await bot.qemu.ssh_ready(vps):
+                result.ssh_ready = True
+                break
+        if state.runstate in {"crashed", "stopped"}:
             break
         await asyncio.sleep(3.0)
         elapsed += 3.0
+
     if not result.running:
+        tail = await bot.qemu.console_tail(vps, 10)
         result.errors.append(
-            f"The machine is `{result.status}` instead of running. "
-            "Check the container log on the host: `docker logs " + vps.name + "`."
+            f"The machine is `{result.runstate}` instead of running."
+            + (f"\n```{tail}```" if tail else "")
         )
-    await bot.store.update(vps.name, last_state=result.status)
+    elif not result.ssh_ready:
+        # Booted but sshd has not answered yet: not a failure, just slow.
+        result.errors.append(
+            "The machine is up but SSH has not answered yet — give it another minute."
+        )
+    await bot.store.update(vps.name, last_state=result.runstate)
     return result
 
 
@@ -80,8 +89,8 @@ async def provision_vps(
     notify: bool = False,
     timeout: float = BOOT_TIMEOUT,
 ) -> ProvisionResult:
-    """Wait for the VM to be up and optionally DM the owner."""
+    """Wait for the machine to be usable and optionally DM the owner."""
     result = await wait_running(bot, vps, timeout=timeout)
-    if notify and result.running:
+    if notify and result.running and result.ssh_ready:
         await notify_owner(bot, vps, vps_ready_embed(vps, bot.settings))
     return result

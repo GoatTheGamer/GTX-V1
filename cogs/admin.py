@@ -1,4 +1,4 @@
-"""Staff and owner commands: admin list, delete, renew, listing and stats."""
+"""Staff and owner commands: staff list, delete, renew, fleet listing, engine."""
 
 from __future__ import annotations
 
@@ -10,12 +10,22 @@ import discord
 from discord.ext import commands
 
 from core.checks import is_staff
-from core.docker_manager import VPSRuntimeError
 from core.distros import distro_label
-from core.ui import ConfirmView, delete_summary, error_embed, info_embed, ok_embed, plan_line
+from core.qemu_manager import VPSRuntimeError
+from core.ui import (
+    ConfirmView,
+    delete_summary,
+    error_embed,
+    info_embed,
+    ok_embed,
+    plan_line,
+    progress_bar,
+)
 from core.utils import human_delta, iso, parse_bool, truncate, utcnow
 
 log = logging.getLogger("miracle.admin")
+
+STATE_ICONS = {"running": "🟢", "suspended": "🟠", "off": "⚪"}
 
 
 class Admin(commands.Cog):
@@ -24,7 +34,7 @@ class Admin(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    # ------------------------------------------------------------------ admin
+    # ------------------------------------------------------------------ staff
     @commands.group(name="admin", invoke_without_command=True)
     @commands.guild_only()
     @commands.is_owner()
@@ -36,7 +46,9 @@ class Admin(commands.Cog):
     @commands.is_owner()
     async def admin_add(self, ctx: commands.Context, member: discord.Member) -> None:
         if member.bot:
-            await ctx.reply(embed=error_embed("Invalid member", "Bots can't be bot admins."), mention_author=False)
+            await ctx.reply(
+                embed=error_embed("Invalid member", "Bots can't be bot admins."), mention_author=False
+            )
             return
         if member.id == self.bot.settings.owner_id:
             await ctx.reply(
@@ -46,7 +58,7 @@ class Admin(commands.Cog):
             return
         if await self.bot.store.add_admin(member.id):
             await ctx.reply(
-                embed=ok_embed("Admin added", f"{member.mention} can now deploy and manage VPS instances."),
+                embed=ok_embed("Admin added", f"{member.mention} can now deploy and manage machines."),
                 mention_author=False,
             )
         else:
@@ -83,8 +95,7 @@ class Admin(commands.Cog):
             lines += [f"🛡️ <@{user_id}>" for user_id in admins]
         else:
             lines.append("No extra admins yet. Add one with `{}admin add @user`.".format(ctx.prefix))
-        embed = info_embed("Staff list", truncate("\n".join(lines), 2000))
-        await ctx.reply(embed=embed, mention_author=False)
+        await ctx.reply(embed=info_embed("Staff list", truncate("\n".join(lines), 2000)), mention_author=False)
 
     # ----------------------------------------------------------------- delete
     @commands.group(name="delete", aliases=["destroy"], invoke_without_command=True)
@@ -94,9 +105,9 @@ class Admin(commands.Cog):
         if target is None:
             await ctx.reply(
                 embed=info_embed(
-                    "Delete a VPS",
-                    f"`{ctx.prefix}delete vps @user` — delete one member's VPS\n"
-                    f"`{ctx.prefix}delete vps all` — delete every VPS (asks to confirm)",
+                    "Delete a machine",
+                    f"`{ctx.prefix}delete vps @user` — delete one member's machine\n"
+                    f"`{ctx.prefix}delete vps all` — delete every machine (asks to confirm)",
                 ),
                 mention_author=False,
             )
@@ -113,7 +124,7 @@ class Admin(commands.Cog):
         target = raw.strip()
         if target.lower() in {"all", "*", "everything"}:
             vps_list = self.bot.store.all()
-            label = "**every VPS**"
+            label = "**every machine**"
         else:
             try:
                 member = await commands.MemberConverter().convert(ctx, target)
@@ -125,19 +136,20 @@ class Admin(commands.Cog):
                 return
             vps = self.bot.store.vps_for(member.id)
             vps_list = [vps] if vps else []
-            label = f"{member.mention}'s VPS"
+            label = f"{member.mention}'s machine"
 
         if not vps_list:
             await ctx.reply(
-                embed=error_embed("Nothing to delete", "No matching VPS was found."), mention_author=False
+                embed=error_embed("Nothing to delete", "No matching machine was found."),
+                mention_author=False,
             )
             return
 
         confirm = ConfirmView(ctx.author.id)
         embed = error_embed(
             "⚠️ Confirm deletion",
-            f"This deletes {label} together with the disk volume. It cannot be undone.\n\n"
-            f"{delete_summary(vps_list, self.bot.settings)}",
+            f"This deletes {label} together with its disk. It cannot be undone.\n\n"
+            f"{delete_summary(vps_list)}",
         )
         message = await ctx.reply(embed=embed, view=confirm, mention_author=False)
         await confirm.wait()
@@ -152,7 +164,7 @@ class Admin(commands.Cog):
         failed: list[str] = []
         for vps in vps_list:
             try:
-                await self.bot.docker.remove(vps.name, vps.node, volume=vps.volume or None)
+                await self.bot.qemu.delete(vps)
             except VPSRuntimeError as exc:
                 failed.append(f"`{vps.name}`: {exc}")
                 continue
@@ -162,7 +174,7 @@ class Admin(commands.Cog):
                 owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
                 await owner.send(
                     embed=info_embed(
-                        "Your VPS was deleted",
+                        "Your machine was deleted",
                         f"`{vps.name}` was removed by staff. Contact them if you need a new one.",
                     )
                 )
@@ -173,7 +185,9 @@ class Admin(commands.Cog):
         if removed:
             description += "**Deleted:**\n" + "\n".join(f"• `{name}`" for name in removed)
         if failed:
-            description += ("\n\n" if description else "") + "**Failed:**\n" + "\n".join(f"• {line}" for line in failed)
+            description += ("\n\n" if description else "") + "**Failed:**\n" + "\n".join(
+                f"• {line}" for line in failed
+            )
         embed = ok_embed("Deletion finished", truncate(description, 2000) or "Nothing was deleted.")
         try:
             await message.edit(embed=embed, view=None)
@@ -188,7 +202,7 @@ class Admin(commands.Cog):
         vps = self.bot.store.vps_for(member.id)
         if vps is None:
             await ctx.reply(
-                embed=error_embed("No VPS found", f"{member.mention} doesn't own a VPS."),
+                embed=error_embed("No machine found", f"{member.mention} doesn't own a machine."),
                 mention_author=False,
             )
             return
@@ -219,53 +233,72 @@ class Admin(commands.Cog):
         vps_list = self.bot.store.all()
         if not vps_list:
             await ctx.reply(
-                embed=info_embed("No VPS yet", "Deploy the first one with `{}create`.".format(ctx.prefix)),
+                embed=info_embed("No machines yet", "Deploy the first one with `{}create`.".format(ctx.prefix)),
                 mention_author=False,
             )
             return
 
         lines: list[str] = []
         for vps in sorted(vps_list, key=lambda item: item.created_at):
-            status = await self.bot.docker.status(vps.name, vps.node)
-            icon = "🟢" if status == "running" else "🔴" if status in {"exited", "dead"} else "⚪"
+            state = await self.bot.qemu.probe(vps)
+            icon = STATE_ICONS.get(state.runstate if state.runstate in STATE_ICONS else "off", "⚪")
+            if state.runstate == "running":
+                icon = "🟢"
+            elif state.runstate in {"suspended", "shutdown"}:
+                icon = "🟠"
+            else:
+                icon = "🔴"
             renew = "auto-renew" if vps.renew else "expires " + (
                 f"<t:{int(vps.expires_dt().timestamp())}:R>" if vps.expires_dt() else "unknown"
             )
             lines.append(
                 f"{icon} `{vps.name}` — <@{vps.owner_id}> • {distro_label(vps.distro)} • "
-                f"{plan_line(vps)} • VNC `{vps.vnc_port}` • {renew}"
+                f"{plan_line(vps)} • SSH `{vps.ssh_port}` • {state.runstate} • {renew}"
             )
-        embed = info_embed(f"🖥️ {len(vps_list)} VPS deployed", truncate("\n".join(lines), 3900))
+        embed = info_embed(f"🖥️ {len(vps_list)} machine(s) deployed", truncate("\n".join(lines), 3900))
         await ctx.reply(embed=embed, mention_author=False)
 
     # ------------------------------------------------------------------ stats
-    @commands.command(name="stats", aliases=["host", "sysinfo"])
+    @commands.command(name="stats", aliases=["engine", "sysinfo"])
     @commands.guild_only()
     @is_staff()
     async def stats(self, ctx: commands.Context) -> None:
         try:
-            info = await self.bot.docker.info()
+            info = await self.bot.qemu.info()
         except VPSRuntimeError as exc:
-            await ctx.reply(embed=error_embed("Docker unavailable", str(exc)), mention_author=False)
+            await ctx.reply(embed=error_embed("Engine unavailable", str(exc)), mention_author=False)
             return
-        vps_list = self.bot.store.all()
-        embed = info_embed("📊 Engine stats", "Only what the bot manages — host hardware stays private.")
+
+        counts = self.bot.store.counts()
+        total = sum(counts.values())
+        embed = info_embed(
+            "📊 Engine status",
+            "Only what the bot manages — host hardware stays private.",
+        )
+        embed.add_field(name="QEMU", value=f"`{info['version']}`", inline=False)
+        embed.add_field(name="KVM", value="✅ available" if info["kvm"] else "❌ /dev/kvm missing", inline=True)
+        embed.add_field(name="Accelerator", value=f"`{info['accel']}`", inline=True)
+        embed.add_field(name="Base images", value=str(info["images"]), inline=True)
         embed.add_field(
-            name="Docker engine",
-            value=f"v{info['version']}",
+            name="Fleet",
+            value=f"🟢 {counts.get('running', 0)} running\n"
+            f"🟠 {counts.get('suspended', 0)} suspended\n"
+            f"⚪ {counts.get('off', 0)} off\n`{progress_bar(counts.get('running', 0), total or 1)}`",
             inline=True,
         )
         embed.add_field(
-            name="Containers",
-            value=f"{info['containers_running']} running / {info['containers']} total",
+            name="Watchdog",
+            value=(
+                f"exit detector {'**on**' if self.bot.settings.suspend_on_exit else '**off**'}\n"
+                f"every **{self.bot.settings.watch_interval}s**"
+            ),
             inline=True,
         )
-        embed.add_field(name="Images", value=str(info["images"]), inline=True)
         embed.add_field(
-            name="Bot uptime", value=human_delta(discord.utils.utcnow() - self.bot.started_at), inline=True
+            name="Bot uptime",
+            value=human_delta(discord.utils.utcnow() - self.bot.started_at),
+            inline=True,
         )
-        embed.add_field(name="Managed VPS", value=str(len(vps_list)), inline=True)
-        embed.add_field(name="Nodes", value=str(len(self.bot.settings.nodes)), inline=True)
         await ctx.reply(embed=embed, mention_author=False)
 
 

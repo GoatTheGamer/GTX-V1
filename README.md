@@ -1,94 +1,124 @@
 # Miracle VM1 (GTX-V1)
 
-A Discord bot that deploys and runs **real Debian 13 virtual machines** on a
-KVM-enabled Docker host. Every VM has its own kernel, its own disk, root SSH
-access and a full graphical console you can open in a browser.
+A Discord bot that deploys and runs **real Debian 13 virtual machines with
+QEMU/KVM**. No Docker, no container pretending to be a server: every machine is
+a QEMU process with its own kernel, its own qcow2 disk, its own SSH port and
+hardware virtualisation through `/dev/kvm`.
 
-Runs on any Docker host, including **Alpine Linux** — no systemd, no
-`systemctl`, and the bot never needs the Docker CLI.
+Three things make it different from a normal panel:
+
+* **Exit detector** — if a machine is powered off from inside, killed or
+  crashes, the bot **suspends** it instead of losing it. RAM and disk stay
+  exactly as they were, and one button brings it back.
+* **Browser terminal (sshx)** — one button installs `sshx` inside the guest and
+  DMs the owner a link to a full root shell in the browser, no SSH client
+  needed.
+* **Ultra premium Discord UI** — live state, RAM usage, protection status and
+  one-tap SSH, terminal, suspend, resume, restart.
 
 ---
 
-## How a VM is deployed
+## How a machine is created
 
-Every machine is the same image, started exactly like the official recipe:
+`>create @user` → wizard → **Deploy** runs, per machine:
 
 ```sh
-docker run -d --name gtx-alice-1234 --restart unless-stopped \
-  --device /dev/kvm \
-  -p <ssh>:2222 -p <vnc>:6080 -p <web>:8006 \
-  -v gtx-alice-1234-vm:/vm \
-  -e RAM=8192 -e CPU=4 -e DISK=64 \
-  -e ROOT_PASS=... -e VNC_PASS=... \
-  -e BRAND_NAME="Debian" -e BRAND_VERSION="13" \
-  hopingboyz/debian13vm
+qemu-img create -f qcow2 -F qcow2 -b debian-13-genericcloud-amd64.qcow2 \
+  /var/lib/miracle/vms/<name>/disk.qcow2 64G
+
+qemu-system-x86_64 -name <name>,process=miracle-<name> \
+  -machine q35,accel=kvm -cpu host -smp 4 -m 8192 \
+  -drive file=.../disk.qcow2,if=virtio,format=qcow2,cache=writeback \
+  -drive file=.../seed.iso,media=cdrom,readonly=on \
+  -netdev user,id=net0,hostfwd=tcp:0.0.0.0:22001-:22 \
+  -device virtio-net-pci,netdev=net0 \
+  -display none -serial file:.../console.log \
+  -qmp unix:.../qmp.sock,server=on,wait=off \
+  -no-shutdown -daemonize -pidfile .../qemu.pid
 ```
 
-The bot allocates the three host ports (SSH, VNC console, web panel) for each
-VM, generates both passwords, caps the container to the RAM and CPU that were
-sold, and keeps the whole machine on one named volume so `>delete` really
-deletes it.
-
-**Requirements on the host:** a kernel with KVM, `/dev/kvm` present, and the
-Docker daemon allowed to use it. `ls -l /dev/kvm` on the host must exist; on a
-VPS host you also need nested virtualisation enabled.
+* The **disk** is a thin overlay on the official Debian 13 cloud image
+  (downloaded once into `IMAGE_DIR`).
+* The **root password and hostname** come from a cloud-init seed ISO
+  (`user-data` + `meta-data`) built with `xorriso`.
+* **SSH** is forwarded from a free host port (`SSH_PORT_BASE`, 22000+) to the
+  guest's port 22.
+* **`-no-shutdown`** is what makes the detector possible: when the guest powers
+  itself off, QEMU keeps the guest and its memory instead of vanishing.
+* **QMP** (`qmp.sock`) is the control channel: status, `stop` (suspend),
+  `cont` (resume), `system_reset` (restart), `system_powerdown` + `quit`
+  (intentional power off).
 
 ---
 
-## Quick start
+## Quick start (host install, no Docker)
 
 ```sh
-cp .env.example .env
-# set DISCORD_TOKEN, BOT_OWNER_ID, PUBLIC_HOST
-docker compose up -d --build
+unzip GTX-V1.zip
+cd GTX-V1
+sudo ./scripts/install.sh        # QEMU, xorriso, python venv, service, folders
+nano .env                        # DISCORD_TOKEN, BOT_OWNER_ID, PUBLIC_HOST
 ```
 
-On Alpine:
+Alpine:
 
 ```sh
-apk add docker docker-cli-compose
-rc-update add docker default
-rc-service docker start
+sudo rc-service miracle restart
+tail -f /var/log/miracle-vm1.log
 ```
 
-Discord Developer Portal → your app → **Bot**:
-* enable **Message Content Intent** and **Server Members Intent**
-* invite it with `bot` + `applications.commands`
+Debian / Ubuntu:
+
+```sh
+sudo systemctl restart miracle-vm1
+journalctl -u miracle-vm1 -f
+```
+
+Discord Developer Portal → your app → **Bot**: enable **Message Content
+Intent** and **Server Members Intent**, then invite it with `bot` +
+`applications.commands`.
+
+**Host requirements:** a kernel with KVM (`ls -l /dev/kvm`), `qemu-system-x86_64`,
+`qemu-img`, `xorriso`, Python 3.10+, and port range `SSH_PORT_BASE` +
+`PORT_SPAN` open in the firewall.
 
 ---
 
-## `>create @user` — the deployment wizard
+## The exit detector
 
-Staff run `>create @user` and the bot posts a live wizard. Nothing is deployed
-until **Deploy** is pressed.
+The watchdog looks at every machine every `WATCH_INTERVAL` seconds (20 by
+default). A machine that the bot believes is running but that QEMU reports as
 
-1. **Node** — where it runs (skipped when only one node is configured).
-2. **Set specs** — one form, in the units people actually type:
-   * RAM in GB — `8G`, `64G`, up to **128 GB**
-   * Disk in GB — `64G`, up to **500 GB**
-   * Cores — up to **16**
-3. **Auto-renew** — toggle on/off.
-4. **Deploy** — pulls the image on first use, boots the machine, DMs the
-   credentials (SSH + VNC) and watches until it is running.
+| QEMU state | Meaning | What happens |
+| --- | --- | --- |
+| `shutdown` | somebody ran `poweroff` / `halt` / `shutdown` inside the guest | frozen, marked **suspended**, owner and staff are told |
+| `stopped` | the QEMU process disappeared | marked **suspended** |
+| `crashed` | guest panic / internal error | marked **suspended** |
+| `paused` | paused outside the panel | marked **suspended** |
 
-Only one software is offered: **Debian 13 (KVM)**.
+Nothing is deleted. The disk and the guest memory are kept, and **RESUME**
+(panel button or `>resume`) continues the same session — for a guest that
+powered off, it boots it again from the same disk.
+
+Set `SUSPEND_ON_EXIT=false` in `.env` to disable the behaviour. Add
+`ALERT_CHANNEL_ID=<channel id>` to post every catch in a staff channel as well
+as in the owner's DMs.
 
 ---
 
-## The VNC console
+## Browser terminal (sshx)
 
-Every VM has its **own VNC port** (and its own VNC password). Two ways in:
+Press **TERMINAL** on the panel, or run `>sshx [@user]`. The bot logs into the
+machine over SSH with the root password cloud-init applied, installs `sshx`
+from `https://sshx.io/get` **inside the guest** (not on the host), starts a
+session and DMs the owner a link like `https://sshx.io/s/abc123#key`.
 
-* **direct** — `http://<PUBLIC_HOST>:<vnc-port>/vnc.html` (port must be
-  reachable from the internet),
-* **public link** — press **VNC** in the panel, or run `>vnc`. The bot installs
-  `cloudflared` inside the machine and opens a **Cloudflare quick tunnel** to
-  its noVNC console, then DMs the owner a link like
-  `https://random-words.trycloudflare.com`.
+Nothing runs on your host and nothing is exposed except that one link. Pressing
+**TERMINAL** again replaces the session with a fresh link, and the link only
+ever leaves the bot by DM.
 
-Quick tunnels are temporary and get a new hostname every time, so pressing
-**VNC** again simply produces a fresh link. Nothing needs to be installed on
-the host — cloudflared lives inside the VM.
+sshx needs two things: the guest needs outbound internet access to `sshx.io`,
+and the machine must be running (resume it first if it is suspended).
 
 ---
 
@@ -97,26 +127,28 @@ the host — cloudflared lives inside the VM.
 | Command | Who | What it does |
 | --- | --- | --- |
 | `>create @user` | staff | Deployment wizard: node → specs → deploy |
-| `>reinstall @user` | staff | Delete the VM and deploy a fresh one (same plan, new passwords/ports) |
-| `>repair [@user]` | staff | Check a VM and rebuild its console tunnel |
-| `>delete vps @user` / `>delete vps all` | staff | Remove one VM or everything (disk included) |
+| `>reinstall @user` | staff | Delete the machine and build a fresh one |
+| `>repair [@user]` | staff | Resume/boot a machine and check SSH |
+| `>delete vps @user` / `>delete vps all` | staff | Remove machines (disk included) |
 | `>renew @user <y\|n>` | staff | Toggle auto-renew and reset the timer |
-| `>vpslist` | staff | Every VM with live status |
-| `>stats` | staff | Engine status (host hardware is never shown) |
+| `>vpslist` | staff | Every machine with live state and port |
+| `>stats` | staff | QEMU engine, KVM, image cache, fleet |
 | `>admin add/remove/list` | owner | Manage staff |
 | `>manage [@user]` | owner/staff | Control panel |
-| `>myvps` | owner | Your VM at a glance |
-| `>vnc [@user]` | owner/staff | Public console link by DM |
-| `>ssh [@user]` | owner/staff | SSH + VNC credentials by DM |
+| `>myvps` | owner | Your machine at a glance |
+| `>ssh [@user]` | owner/staff | SSH credentials by DM |
+| `>sshx [@user]` | owner/staff | sshx browser terminal link by DM |
+| `>suspend [@user]` | owner/staff | Freeze the machine (memory kept) |
+| `>resume [@user]` | owner/staff | Continue a suspended machine |
 | `>start` / `>stop` / `>restart` | owner/staff | Power actions |
 | `>ping` / `>uptime` / `>help` | everyone | Info |
 
-**Panel buttons:** `VNC` (console link in DM) · `SSH` (credentials in DM) ·
-`START` · `STOP` · `RESTART`. Panels are registered at startup, so they keep
-working after a restart.
+**Panel buttons:** `SSH` · `SUSPEND` · `RESUME` · `TERMINAL` (sshx) ·
+`RESTART` · `REFRESH`.
+Panels are registered at startup, so they keep working after a restart.
 
-Members only ever see their own plan — RAM, cores, disk, OS, node label, ports.
-Host CPU, RAM, kernel and OS are never displayed anywhere.
+Members only see their own plan — RAM, cores, disk, image, node label, port.
+Host CPU, RAM, kernel and disk are never displayed.
 
 ---
 
@@ -124,59 +156,66 @@ Host CPU, RAM, kernel and OS are never displayed anywhere.
 
 | Resource | Range |
 | --- | --- |
-| RAM | 1 – 128 GB (passed to the VM as `RAM`, the cgroup is capped just above it) |
-| CPU | 1 – 16 vCPU (`CPU` + a Docker CPU quota) |
-| Disk | 8 – 500 GB (`DISK`, the size of the VM's own disk) |
+| RAM | 1 – 128 GB (passed to QEMU as `-m`) |
+| CPU | 1 – 16 vCPU (`-smp`) |
+| Disk | 8 – 500 GB (qcow2 virtual size) |
 
-The machine cannot borrow more RAM than it was sold: the container is capped at
-the sold amount plus a fixed 1 GB for QEMU/overlay overhead, with swap capped at
-the same value.
+QEMU only ever gets what was sold: the guest cannot borrow memory from the
+host, because it is a real virtual machine with a fixed RAM size.
 
 ---
 
 ## Scripts
 
-| Script | Where | Purpose |
-| --- | --- | --- |
-| `scripts/vnc-tunnel.sh` | inside a VM | installs cloudflared, opens the console tunnel |
-| `scripts/fix.sh` | Docker host | list VMs, rebuild console tunnels, read logs, rebuild the bot |
-| `scripts/token-fix.sh` | Docker host | fixes `Improper token has been passed` |
-| `scripts/update.sh` | Docker host | updates the whole bot: files, image, container |
+| Script | Purpose |
+| --- | --- |
+| `scripts/install.sh` | install QEMU + Python, create the venv, folders and service |
+| `scripts/update.sh` | back up, install a newer package, update deps, restart |
+| `scripts/fix.sh` | list machines, read a guest console, stop a machine, diagnose |
+| `scripts/token-fix.sh` | fix a broken `DISCORD_TOKEN` in `.env` |
 
 All of them are plain POSIX `sh`, so they work on Alpine (busybox ash).
 
 ```sh
 ./scripts/fix.sh --list
-./scripts/fix.sh --tunnel              # every running VM
-./scripts/fix.sh --tunnel gtx-abc-1234
-./scripts/fix.sh --logs gtx-abc-1234
+./scripts/fix.sh --diagnose
+./scripts/fix.sh --console gtx-alice-1234
+./scripts/fix.sh --stop gtx-alice-1234
+./scripts/update.sh --check
 ```
 
 ---
 
 ## Updating
 
-One command, on the Docker host, in the bot folder:
-
 ```sh
-./scripts/update.sh                       # rebuild the image, restart, keep data
-./scripts/update.sh --from GTX-V1.zip     # install a newer package, then rebuild
-./scripts/update.sh --images              # also pull the Debian 13 VM image
-./scripts/update.sh --check               # show what it would do, change nothing
-./scripts/update.sh --no-deploy           # copy files only
-./scripts/update.sh --no-backup
+./scripts/update.sh                       # files + deps + restart
+./scripts/update.sh --from GTX-V1.zip     # install a newer package first
+./scripts/update.sh --check               # show what it would do
+./scripts/update.sh --no-restart          # files only
 ```
 
-What it does:
+Backups land in `backups/miracle-<date>.tar.gz` (`.env`, `data/`, code).
+Machines live in `VM_DIR` and are never touched by an update.
 
-1. backs up `.env`, `data/` and the current code to `backups/miracle-<date>.tar.gz`
-2. with `--from`, unpacks the package and replaces the code (`bot.py`, `core/`,
-   `cogs/`, `scripts/`, `Dockerfile`, `requirements.txt`)
-3. keeps your `.env`, `data/` (VM records and passwords) untouched, and never
-   overwrites a customised `docker-compose.yml` — the new one lands next to it
-   as `docker-compose.yml.new`
-4. rebuilds the bot image, recreates the container and waits until it is
-   `running`, then prints the last log lines
+---
+
+## Moving from 3.x (the Docker version)
+
+3.x ran every VPS as a Docker container from `hopingboyz/debian13vm`. 4.x runs
+QEMU directly, so old containers must be recreated:
+
+1. keep a copy of the old records:
+   ```sh
+   docker cp miracle-vm1:/app/data/data.json ./data-3x.json
+   docker compose down
+   ```
+2. run `sudo ./scripts/install.sh`, then `sudo ./scripts/update.sh`
+3. recreate each member's machine with `>create @user` (same specs)
+
+Old containers and volumes can be removed with
+`docker rm -f $(docker ps -aq --filter label=miracle.vps=1)` once the new
+machines are up.
 
 ---
 
@@ -184,15 +223,16 @@ What it does:
 
 | Symptom | Fix |
 | --- | --- |
-| `This node cannot run a KVM machine: /dev/kvm is missing` | enable hardware/nested virtualisation; `ls -l /dev/kvm` on the host must exist |
-| `Improper token has been passed` / `401 Unauthorized` | run `./scripts/token-fix.sh` |
-| `Cannot reach the Docker daemon` at startup | `/var/run/docker.sock` not mounted, or no permission |
-| `Could not pull hopingboyz/debian13vm` | the host needs internet access to Docker Hub; try `docker pull hopingboyz/debian13vm` |
-| VNC page does not load on the direct port | that port is not open in the host firewall — use the **VNC** button instead (Cloudflare tunnel) |
-| `cloudflared did not publish a link` | the VM has no internet, or GitHub is blocked; retry with `>repair @user` |
-| Tunnel link stopped working | quick tunnels expire — press **VNC** again |
-| Buttons say "interaction failed" | the bot restarted before the panel was registered — run `>manage` once |
+| `QEMU refused to boot` / `KVM not available` | `ls -l /dev/kvm` must exist; enable VT-x/AMD-V or nested virtualisation |
+| `Could not download the Debian 13 cloud image` | no outbound HTTPS; download the qcow2 by hand into `IMAGE_DIR` |
+| `No ISO builder found` | `apk add xorriso` / `apt install xorriso` |
+| Machine boots but SSH refuses | give it another minute; check `./scripts/fix.sh --console <name>` |
+| `token-fix.sh` | run it after resetting the token in the Developer Portal |
+| Buttons say "interaction failed" | the bot restarted before panels were registered — run `>manage` once |
 | User gets no DMs | they must allow DMs from server members |
+| `sshx did not publish a link` | the guest cannot reach sshx.io, or the install failed — check `./scripts/fix.sh --console <name>` |
+| `SSH refused the root password` | the machine was built before its password was stored — `>reinstall @user` |
+| Port already in use | the picker skips used ports; widen `PORT_SPAN` if the pool is full |
 
 ---
 
@@ -202,29 +242,27 @@ What it does:
 GTX-V1/
 ├── bot.py                    # entrypoint, intents, error handling, panel restore
 ├── core/
-│   ├── config.py             # environment settings, node list, port pools
-│   ├── distros.py            # the Debian 13 KVM machine definition
-│   ├── docker_manager.py     # docker run flags, ports, cloudflared tunnels
-│   ├── provisioning.py       # boot watching + "your VM is ready" DM
-│   ├── store.py              # JSON persistence
-│   ├── ui.py                 # premium embeds + persistent button views
+│   ├── config.py             # settings: dirs, qemu binaries, limits, detector
+│   ├── distros.py            # the Debian 13 cloud image definition
+│   ├── qemu_manager.py       # qemu-img, cloud-init, QMP, suspend/resume, ports
+│   ├── provisioning.py       # boot + SSH watching, "your machine is ready" DM
+│   ├── store.py              # JSON persistence (state, suspend reason, events)
+│   ├── ui.py                 # premium embeds + persistent control panel
 │   ├── checks.py             # staff check
-│   └── utils.py              # size parsing (`8G`, `64G`), formatting
+│   └── utils.py              # size parsing (`8G`), formatting
 ├── cogs/
-│   ├── vps.py                # create wizard, reinstall, manage, ssh, vnc, power
+│   ├── vps.py                # create wizard, reinstall, panel, ssh, power, suspend
 │   ├── admin.py              # admin, delete, renew, vpslist, stats
 │   ├── general.py            # help, ping, uptime
-│   └── tasks.py              # renewals, expiry
+│   └── tasks.py              # exit detector + renewals
 ├── scripts/
-│   ├── vnc-tunnel.sh
+│   ├── install.sh
+│   ├── update.sh
 │   ├── fix.sh
-│   ├── token-fix.sh
-│   └── update.sh
+│   └── token-fix.sh
 ├── VERSION
-├── Dockerfile
-├── docker-compose.yml
 └── .env.example
 ```
 
-Secrets live in `.env` and `data/data.json` (root + VNC passwords). Both are
+Secrets live in `.env` and `data/data.json` (root passwords). Both are
 git-ignored — never share them.

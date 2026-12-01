@@ -2,65 +2,107 @@
 # ===========================================================================
 #  Miracle VM1 - token-fix.sh
 #
-#  Fixes "discord.errors.LoginFailure: Improper token has been passed",
-#  which is Discord rejecting the token in .env - not a code problem.
+#  Fixes "Improper token has been passed" / 401 Unauthorized.
 #
-#  Run it in the folder with docker-compose.yml, on the Docker host:
+#    ./scripts/token-fix.sh                 # clean up the token in .env
+#    ./scripts/token-fix.sh --check         # only test it, change nothing
+#    ./scripts/token-fix.sh --token XXXX    # set a token directly
 #
-#      ./scripts/token-fix.sh
-#
-#  It asks for a fresh token, checks it against Discord *before* touching
-#  anything, then rewrites DISCORD_TOKEN in .env and recreates the bot.
-#  Get the token from: Developer Portal -> your app -> Bot -> Reset Token.
+#  A Discord bot token is three dot separated parts and contains no spaces,
+#  quotes or newlines. Most broken tokens have a stray space, quotes, or the
+#  word "Bot " in front of them.
 # ===========================================================================
-set -u
+set -eu
 
-cd "$(dirname "$0")/.." 2>/dev/null || true
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$(dirname -- "$SCRIPT_DIR")" && pwd)
+ENV_FILE="$ROOT/.env"
 
-if [ -z "${TOKEN:-}" ]; then
-    printf 'Paste your NEW bot token: '
-    read -r TOKEN
-fi
+MODE=fix
+NEW_TOKEN=""
 
-# Strip spaces, CRLF leftovers, an accidental "Bot " prefix or quotes.
-TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:]' | sed -e 's/^[Bb][Oo][Tt]//' -e "s/^[\"']//" -e "s/[\"']$//")
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -h | --help)
+            sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+            exit 0
+            ;;
+        --check) MODE=check ;;
+        --token)
+            shift
+            NEW_TOKEN=${1:-}
+            [ -n "$NEW_TOKEN" ] || { echo "error: --token needs a value" >&2; exit 1; }
+            MODE=set
+            ;;
+        *) echo "unknown option: $1" >&2; exit 1 ;;
+    esac
+    shift
+done
 
-if [ -z "$TOKEN" ]; then
-    echo "No token given. Nothing changed."
-    exit 1
-fi
+say() { printf '%s\n' "$*"; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-code=$(curl -s -o /tmp/miracle_me.json -w '%{http_code}' \
-    -H "Authorization: Bot $TOKEN" https://discord.com/api/v10/users/@me 2>/dev/null || echo 000)
-echo "Discord said: HTTP $code"
+[ -f "$ENV_FILE" ] || die ".env not found in $ROOT (cp .env.example .env)"
 
-if [ "$code" != "200" ]; then
-    echo "==> That token is NOT valid. Nothing was written."
-    cat /tmp/miracle_me.json 2>/dev/null
-    echo
-    echo "Check: you copied the TOKEN (not the Application ID or Client Secret),"
-    echo "the app is the same bot you invited, and you pressed Reset Token just now."
-    exit 1
-fi
+current=$(sed -n 's/^DISCORD_TOKEN=//p' "$ENV_FILE" | tail -n 1)
 
-printf 'Logged in as: '
-sed -n 's/.*"username": *"\([^"]*\)".*/\1/p' /tmp/miracle_me.json
+clean_token() {
+    # strip whitespace, quotes, and an accidental "Bot " prefix
+    printf '%s' "$1" |
+        tr -d '\r\n\t ' |
+        sed -e 's/^["'"'"']//' -e 's/["'"'"']$//' \
+            -e 's/^[Bb][Oo][Tt]//' \
+            -e 's/^["'"'"']//' -e 's/["'"'"']$//'
+}
 
-touch .env
-if grep -q '^DISCORD_TOKEN=' .env; then
-    sed -i.bak "s|^DISCORD_TOKEN=.*|DISCORD_TOKEN=$TOKEN|" .env
-    rm -f .env.bak
-else
-    printf 'DISCORD_TOKEN=%s\n' "$TOKEN" >>.env
-fi
-chmod 600 .env 2>/dev/null || true
-echo "Saved to .env"
+test_token() {
+    token=$1
+    command -v curl >/dev/null 2>&1 || { say "curl not installed - skipping the live test"; return 0; }
+    code=$(curl -s -o /dev/null -w '%{http_code}' \
+        -H "Authorization: Bot $token" \
+        https://discord.com/api/v10/users/@me || echo 000)
+    case "$code" in
+        200) say "token test: OK (200)" ; return 0 ;;
+        401) say "token test: REJECTED (401) - the token is wrong or was reset" ; return 1 ;;
+        000) say "token test: could not reach discord.com" ; return 0 ;;
+        *) say "token test: HTTP $code" ; return 0 ;;
+    esac
+}
 
-# env_file values only reach the container on recreate, not on restart.
-if docker compose version >/dev/null 2>&1; then
-    docker compose up -d --force-recreate
-else
-    docker-compose up -d --force-recreate
-fi
-sleep 6
-docker logs --tail=25 miracle-vm1 2>&1 || true
+case "$MODE" in
+    check)
+        say "token in .env: $(printf '%s' "$current" | wc -c | tr -d ' ') characters"
+        test_token "$(clean_token "$current")" || true
+        ;;
+    set)
+        cleaned=$(clean_token "$NEW_TOKEN")
+        case "$cleaned" in
+            *.*.*) ;;
+            *) die "that does not look like a bot token (it has no dots)" ;;
+        esac
+        tmp="$ENV_FILE.tmp"
+        sed "s|^DISCORD_TOKEN=.*|DISCORD_TOKEN=$cleaned|" "$ENV_FILE" >"$tmp"
+        mv "$tmp" "$ENV_FILE"
+        chmod 600 "$ENV_FILE"
+        say "token written to $ENV_FILE"
+        test_token "$cleaned" || true
+        ;;
+    *)
+        cleaned=$(clean_token "$current")
+        if [ "$cleaned" = "$current" ]; then
+            say "the token looked fine already - testing it"
+        else
+            tmp="$ENV_FILE.tmp"
+            sed "s|^DISCORD_TOKEN=.*|DISCORD_TOKEN=$cleaned|" "$ENV_FILE" >"$tmp"
+            mv "$tmp" "$ENV_FILE"
+            chmod 600 "$ENV_FILE"
+            say "cleaned up a malformed DISCORD_TOKEN line in $ENV_FILE"
+        fi
+        test_token "$cleaned" || say "get a fresh token: Discord Developer Portal -> Bot -> Reset Token"
+        ;;
+esac
+
+say ""
+say "restart the bot afterwards:"
+say "  sudo rc-service miracle restart    (Alpine)"
+say "  sudo systemctl restart miracle-vm1 (systemd)"

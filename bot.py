@@ -1,9 +1,9 @@
-"""Miracle VM1 — a Discord front end for KVM virtual machines.
+"""Miracle VM1 — a Discord front end for QEMU/KVM virtual machines.
 
-Every VM is Debian 13 on real hardware virtualisation (`/dev/kvm`), started by
-the bot through the Docker socket.  The bot itself runs inside a plain
-container (no systemd): state lives in a JSON file and the process is kept
-alive by Docker's restart policy.
+Every machine is Debian 13 booted by `qemu-system-x86_64` on real hardware
+virtualisation (`/dev/kvm`).  The bot runs directly on the host: it owns the
+machine images, the qcow2 disks and the QMP control sockets, so it can suspend
+and resume machines without a container runtime in the way.
 """
 
 from __future__ import annotations
@@ -15,7 +15,7 @@ import discord
 from discord.ext import commands
 
 from core.config import Settings
-from core.docker_manager import DockerManager, VPSRuntimeError
+from core.qemu_manager import QemuManager, VPSRuntimeError
 from core.store import Store, VPS
 from core.ui import ManageView, error_embed, set_brand_icon
 from core.utils import utcnow
@@ -40,25 +40,24 @@ class MiracleVM(commands.Bot):
         )
         self.settings = settings
         self.store = Store(settings.data_dir / "data.json")
-        self.docker = DockerManager(settings)
+        self.qemu = QemuManager(settings)
         self.started_at = utcnow()
-        self.docker_version = "unavailable"
+        self.engine_version = "unavailable"
 
     # ------------------------------------------------------------- lifecycle
     async def setup_hook(self) -> None:
         await self.store.load()
-        try:
-            self.docker_version = await self.docker.connect()
-            log.info("Connected to Docker %s", self.docker_version)
-        except VPSRuntimeError as exc:
-            log.error("Docker is not reachable: %s", exc)
+        self.engine_version = await self.qemu.version()
+        log.info("QEMU engine: %s", self.engine_version)
+        for problem in await self.qemu.diagnose():
+            log.warning("Engine problem: %s", problem)
 
         for extension in EXTENSIONS:
             await self.load_extension(extension)
         log.info("Loaded %d extension(s)", len(EXTENSIONS))
 
-        # Persistent panels: one registered view per stored VPS, so the buttons
-        # keep working after a restart instead of failing with "session expired".
+        # Persistent panels: one registered view per stored machine, so the
+        # buttons keep working after a restart instead of "session expired".
         restored = 0
         for vps in self.store.all():
             try:
@@ -75,7 +74,9 @@ class MiracleVM(commands.Bot):
             set_brand_icon(user.display_avatar.url)
         try:
             await self.change_presence(
-                activity=discord.Activity(type=discord.ActivityType.watching, name="the VPS fleet")
+                activity=discord.Activity(
+                    type=discord.ActivityType.watching, name="the machine fleet"
+                )
             )
         except discord.HTTPException:
             pass
@@ -107,7 +108,9 @@ class MiracleVM(commands.Bot):
             text = str(error) or "You don't have permission to use this command."
             await ctx.reply(embed=error_embed("Not allowed", text), mention_author=False)
             return
-        if isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument, commands.BadUnionArgument)):
+        if isinstance(
+            error, (commands.MissingRequiredArgument, commands.BadArgument, commands.BadUnionArgument)
+        ):
             await ctx.reply(
                 embed=error_embed(
                     "Bad command",
@@ -117,12 +120,14 @@ class MiracleVM(commands.Bot):
             )
             return
         if isinstance(error, VPSRuntimeError):
-            await ctx.reply(embed=error_embed("VPS error", str(error)), mention_author=False)
+            await ctx.reply(embed=error_embed("Machine error", str(error)), mention_author=False)
             return
 
         log.error("Unhandled error in command %s", ctx.command, exc_info=error)
         await ctx.reply(
-            embed=error_embed("Something went wrong", "The error was logged. Ask a bot admin to check the logs."),
+            embed=error_embed(
+                "Something went wrong", "The error was logged. Ask a bot admin to check the logs."
+            ),
             mention_author=False,
         )
 
@@ -144,6 +149,8 @@ def main() -> None:
 
     logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+    settings.vm_dir.mkdir(parents=True, exist_ok=True)
+    settings.image_dir.mkdir(parents=True, exist_ok=True)
 
     bot = MiracleVM(settings)
     try:

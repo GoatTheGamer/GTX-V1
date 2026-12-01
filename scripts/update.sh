@@ -2,39 +2,32 @@
 # ===========================================================================
 #  Miracle VM1 - update.sh
 #
-#  Updates the whole bot in one command: newer files, rebuilt image, fresh
-#  container. Your .env, data/ (VPS records + passwords) and docker-compose.yml
+#  Updates the bot in one command: newer files, fresh dependencies, restart.
+#  Your .env, data/ (machine records + passwords) and every running machine
 #  are kept, and everything is backed up first.
 #
-#  It always updates the folder this file sits in, so use the copy that
-#  belongs to your install. Run it on the Docker HOST:
-#
-#    ./scripts/update.sh                     # rebuild + restart, keep data
+#    ./scripts/update.sh                     # files + deps + restart
 #    ./scripts/update.sh --from GTX-V1.zip   # install a newer package first
-#    ./scripts/update.sh --images            # also pull the Debian 13 VM image
 #    ./scripts/update.sh --check             # show what it would do, no changes
-#    ./scripts/update.sh --no-deploy         # copy files only, do not rebuild
+#    ./scripts/update.sh --no-restart        # update files, do not restart
 #    ./scripts/update.sh --no-backup
 #
 #  Works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch.
-#  Alpine extras: apk add docker docker-cli-compose unzip
 # ===========================================================================
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
-COMPOSE_FILE="$ROOT/docker-compose.yml"
-BOT_NAME="miracle-vm1"
-VM_IMAGE="hopingboyz/debian13vm"
+SERVICE=miracle-vm1
+INIT=miracle
 
 FROM=""
-IMAGES=0
-DEPLOY=1
+RESTART=1
 BACKUP=1
 CHECK=0
 
 usage() {
-    sed -n '2,22p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
@@ -47,14 +40,10 @@ while [ "$#" -gt 0 ]; do
             [ -n "$FROM" ] || { echo "error: --from needs a file or folder" >&2; exit 1; }
             ;;
         --from=*) FROM=${1#*=} ;;
-        --images) IMAGES=1 ;;
-        --no-deploy) DEPLOY=0 ;;
+        --no-restart) RESTART=0 ;;
         --no-backup) BACKUP=0 ;;
         --check | --dry-run) CHECK=1 ;;
-        *)
-            echo "unknown option: $1" >&2
-            usage 1
-            ;;
+        *) echo "unknown option: $1" >&2; usage 1 ;;
     esac
     shift
 done
@@ -64,46 +53,33 @@ step() { printf '\n==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
-# --------------------------------------------------------------- environment
-compose() {
-    if docker compose version >/dev/null 2>&1; then
-        docker compose -f "$COMPOSE_FILE" "$@"
-    elif command -v docker-compose >/dev/null 2>&1; then
-        docker-compose -f "$COMPOSE_FILE" "$@"
-    else
-        die "docker compose is not installed (Alpine: apk add docker-cli-compose)"
-    fi
-}
-
-have_docker() { command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; }
+SUDO=""
+if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then
+    SUDO="sudo"
+fi
 
 version() {
-    if [ -f "$1/VERSION" ]; then
-        tr -d '[:space:]' <"$1/VERSION"
-    else
-        echo "unknown"
-    fi
+    if [ -f "$1/VERSION" ]; then tr -d '[:space:]' <"$1/VERSION"; else echo unknown; fi
 }
 
-# ------------------------------------------------------------------- backups
+STAGE=""
+cleanup() { [ -n "${STAGE:-}" ] && [ -d "${STAGE:-}" ] && rm -rf "$STAGE"; return 0; }
+trap cleanup EXIT HUP INT TERM
+
+# ------------------------------------------------------------------- backup
 backup_now() {
     ts=$(date +%Y%m%d-%H%M%S)
     mkdir -p "$ROOT/backups"
     out="$ROOT/backups/miracle-$ts.tar.gz"
     step "Backing up .env, data/ and the current code"
-
     list=""
-    for item in .env data bot.py core cogs scripts requirements.txt \
-        Dockerfile docker-compose.yml README.md .env.example VERSION; do
-        if [ -e "$ROOT/$item" ]; then
-            list="$list $item"
-        fi
+    for item in .env data bot.py core cogs scripts requirements.txt README.md .env.example VERSION; do
+        [ -e "$ROOT/$item" ] && list="$list $item"
     done
     if [ -z "$list" ]; then
         warn "nothing to back up yet"
         return 0
     fi
-
     # shellcheck disable=SC2086
     if tar czf "$out" -C "$ROOT" $list 2>/dev/null; then
         say "backup: $out"
@@ -112,14 +88,7 @@ backup_now() {
     fi
 }
 
-cleanup() {
-    if [ -n "${STAGE:-}" ] && [ -d "${STAGE:-}" ]; then
-        rm -rf "$STAGE"
-    fi
-    return 0
-}
-
-# --------------------------------------------------------------- package copy
+# ------------------------------------------------------------------ package
 staging_dir() {
     src=$1
     [ -e "$src" ] || die "$src does not exist"
@@ -129,12 +98,7 @@ staging_dir() {
             command -v unzip >/dev/null 2>&1 || die "unzip is missing (Alpine: apk add unzip)"
             unzip -q "$src" -d "$tmp" || die "could not unpack $src"
             ;;
-        *.tar.gz | *.tgz)
-            tar xzf "$src" -C "$tmp" || die "could not unpack $src"
-            ;;
-        */)
-            cp -a "$src." "$tmp/" 2>/dev/null || die "could not read $src"
-            ;;
+        *.tar.gz | *.tgz) tar xzf "$src" -C "$tmp" || die "could not unpack $src" ;;
         *)
             if [ -d "$src" ]; then
                 cp -a "$src/." "$tmp/" 2>/dev/null || die "could not read $src"
@@ -143,7 +107,6 @@ staging_dir() {
             fi
             ;;
     esac
-
     if [ -f "$tmp/bot.py" ]; then
         printf '%s\n' "$tmp"
         return 0
@@ -156,110 +119,62 @@ staging_dir() {
 copy_package() {
     pkg=$1
     step "Installing files from $pkg"
-    for item in bot.py core cogs scripts requirements.txt Dockerfile README.md .env.example VERSION; do
+    for item in bot.py core cogs scripts requirements.txt README.md .env.example VERSION; do
         [ -e "$pkg/$item" ] || continue
         rm -rf "$ROOT/$item"
         cp -a "$pkg/$item" "$ROOT/$item"
         say "  updated $item"
     done
-
-    if [ -f "$pkg/docker-compose.yml" ]; then
-        if [ -f "$COMPOSE_FILE" ] && ! cmp -s "$pkg/docker-compose.yml" "$COMPOSE_FILE"; then
-            cp -a "$pkg/docker-compose.yml" "$ROOT/docker-compose.yml.new"
-            say "  your docker-compose.yml was kept; the new one is docker-compose.yml.new"
-        else
-            cp -a "$pkg/docker-compose.yml" "$COMPOSE_FILE"
-            say "  updated docker-compose.yml"
-        fi
-    fi
-
-    if [ ! -f "$ROOT/.env" ]; then
-        if [ -f "$ROOT/.env.example" ]; then
-            cp "$ROOT/.env.example" "$ROOT/.env"
-            warn ".env was missing - created it from .env.example, fill in DISCORD_TOKEN and BOT_OWNER_ID"
-        fi
-    fi
-
+    # Old Docker files are gone in 4.x - remove leftovers so nothing tries to
+    # start a container build.
+    rm -f "$ROOT/Dockerfile" "$ROOT/docker-compose.yml" "$ROOT/docker-compose.yml.new"
+    rm -f "$ROOT/scripts/vnc-tunnel.sh" "$ROOT/core/docker_manager.py"
+    [ -f "$ROOT/.env" ] || { cp "$ROOT/.env.example" "$ROOT/.env"; chmod 600 "$ROOT/.env"; }
     chmod +x "$ROOT/scripts/"*.sh 2>/dev/null || true
 }
 
-# ------------------------------------------------------------------- VM image
-build_images() {
-    step "Pulling the Debian 13 VM image"
-    if docker pull "$VM_IMAGE" >/dev/null 2>&1; then
-        say "  $VM_IMAGE is ready"
+# ------------------------------------------------------------------- deploy
+install_requirements() {
+    step "Installing Python dependencies"
+    [ -x "$ROOT/.venv/bin/python" ] || "$ROOT/scripts/install.sh" --no-deps --no-service
+    "$ROOT/.venv/bin/python" -m pip install -q -r "$ROOT/requirements.txt"
+    say "  dependencies up to date"
+}
+
+restart_service() {
+    step "Restarting the bot"
+    if [ -f "/etc/init.d/$INIT" ] && command -v rc-service >/dev/null 2>&1; then
+        $SUDO rc-service "$INIT" restart
+        say "state: $($SUDO rc-service "$INIT" status 2>&1 | head -n 1)"
+    elif command -v systemctl >/dev/null 2>&1 && [ -f "/etc/systemd/system/$SERVICE.service" ]; then
+        $SUDO systemctl restart "$SERVICE"
+        say "state: $($SUDO systemctl is-active "$SERVICE" 2>/dev/null || true)"
     else
-        warn "could not pull $VM_IMAGE - the bot will try again at the first deploy"
+        warn "no service installed - start it with: cd $ROOT && ./.venv/bin/python bot.py"
+        return 0
     fi
 }
 
-# --------------------------------------------------------------------- deploy
-deploy() {
-    step "Rebuilding the bot image and recreating the container"
-    compose up -d --build --remove-orphans
-
-    step "Waiting for $BOT_NAME to come up"
-    i=0
-    state="unknown"
-    while [ "$i" -lt 45 ]; do
-        state=$(docker inspect -f '{{.State.Status}}' "$BOT_NAME" 2>/dev/null || echo missing)
-        case "$state" in
-            running) break ;;
-        esac
-        i=$((i + 1))
-        sleep 2
-    done
-
-    say "state: $state"
-    say ""
-    docker logs --tail=30 "$BOT_NAME" 2>&1 || true
-
-    case "$state" in
-        running)
-            step "Update finished"
-            say "Miracle VM1 $(version "$ROOT") is running."
-            say "In Discord try >ping, then >create @user."
-            ;;
-        *)
-            printf '\n' >&2
-            warn "$BOT_NAME is $state, not running. Check the log above."
-            warn "Common causes: bad DISCORD_TOKEN (./scripts/token-fix.sh), missing .env, Docker socket not mounted."
-            exit 1
-            ;;
-    esac
-}
-
 # ----------------------------------------------------------------------- main
-STAGE=""
-trap cleanup EXIT HUP INT TERM
-
 say "Miracle VM1 updater"
 say "folder : $ROOT"
 say "version: $(version "$ROOT")"
 
 if [ "$CHECK" -eq 1 ]; then
     step "Check only - nothing will change"
-    have_docker && say "docker : OK" || say "docker : NOT reachable"
-    if [ -f "$COMPOSE_FILE" ]; then say "compose: $COMPOSE_FILE"; else say "compose: MISSING"; fi
-    if [ -f "$ROOT/.env" ]; then say ".env   : present"; else say ".env   : MISSING"; fi
-    if [ -d "$ROOT/data" ]; then say "data   : present"; else say "data   : will be created"; fi
-    say "image  : $VM_IMAGE"
-    [ -n "$FROM" ] && say "package: $FROM" || say "package: none (in-place rebuild)"
-    [ "$DEPLOY" -eq 1 ] && say "deploy : yes" || say "deploy : no"
-    [ "$BACKUP" -eq 1 ] && say "backup : yes" || say "backup : no"
+    [ -x "$ROOT/.venv/bin/python" ] && say "venv    : OK" || say "venv    : missing (install.sh)"
+    command -v qemu-system-x86_64 >/dev/null 2>&1 && say "qemu    : OK" || say "qemu    : MISSING"
+    [ -e /dev/kvm ] && say "/dev/kvm: present" || say "/dev/kvm: MISSING"
+    [ -f "$ROOT/.env" ] && say ".env    : present" || say ".env    : MISSING"
+    [ -d "$ROOT/data" ] && say "data    : present" || say "data    : will be created"
+    [ -n "$FROM" ] && say "package : $FROM" || say "package : none"
+    [ "$RESTART" -eq 1 ] && say "restart : yes" || say "restart : no"
     exit 0
 fi
 
-[ -f "$COMPOSE_FILE" ] || die "docker-compose.yml not found in $ROOT - run this from the GTX-V1 folder"
-if [ "$DEPLOY" -eq 1 ] || [ "$IMAGES" -eq 1 ]; then
-    have_docker || die "cannot talk to Docker (is the daemon running? try: sudo ./scripts/update.sh)"
-else
-    have_docker || warn "Docker is not reachable - copying files only"
-fi
+[ -f "$ROOT/bot.py" ] || die "bot.py not found in $ROOT - run this from the GTX-V1 folder"
 
-if [ "$BACKUP" -eq 1 ]; then
-    backup_now
-fi
+[ "$BACKUP" -eq 1 ] && backup_now
 
 if [ -n "$FROM" ]; then
     STAGE=$(staging_dir "$FROM")
@@ -267,13 +182,13 @@ if [ -n "$FROM" ]; then
     say "new version: $(version "$ROOT")"
 fi
 
-if [ "$IMAGES" -eq 1 ]; then
-    build_images
-fi
+install_requirements
 
-if [ "$DEPLOY" -eq 1 ]; then
-    deploy
+if [ "$RESTART" -eq 1 ]; then
+    restart_service
+    step "Update finished"
+    say "Miracle VM1 $(version "$ROOT") is installed."
+    say "In Discord try >ping, then >manage."
 else
-    step "Files updated (no deploy requested)"
-    say "Run ./scripts/update.sh again without --no-deploy to rebuild and restart."
+    step "Files updated (no restart requested)"
 fi
