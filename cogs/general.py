@@ -49,19 +49,19 @@ class General(commands.Cog):
         embed = discord.Embed(
             title="🖥️ Miracle VM1",
             description=(
-                f"Premium Docker-powered VPS control panel.\n{DIVIDER}\n"
+                f"Premium KVM virtual machines, controlled from Discord.\n{DIVIDER}\n"
                 f"Prefix `{prefix}` • `<>` required • `[]` optional\n"
                 "-# Credentials and links are only ever sent by DM."
             ),
             color=0x6C5CE7,
         )
         embed.add_field(
-            name="🎛️ Your VPS",
+            name="🎛️ Your VM",
             value=(
                 f"`{prefix}manage [@user]` — control panel with buttons\n"
-                f"`{prefix}myvps` — quick status of your VPS\n"
-                f"`{prefix}ssh [@user]` — SSH credentials in DM\n"
-                f"`{prefix}sshx [@user]` — browser terminal link in DM\n"
+                f"`{prefix}myvps` — quick status of your VM\n"
+                f"`{prefix}vnc [@user]` — public VNC console link in DM\n"
+                f"`{prefix}ssh [@user]` — SSH + VNC credentials in DM\n"
                 f"`{prefix}start` / `{prefix}stop` / `{prefix}restart` — power actions"
             ),
             inline=False,
@@ -69,12 +69,12 @@ class General(commands.Cog):
         embed.add_field(
             name="🛡️ Staff",
             value=(
-                f"`{prefix}create @user` — deployment wizard (node → software → specs)\n"
-                f"`{prefix}reinstall @user` — wipe a VPS and rebuild it fresh\n"
-                f"`{prefix}repair [@user]` — reinstall sshx (fixes sshx)\n"
-                f"`{prefix}delete vps @user|all` — delete one VPS or everything\n"
+                f"`{prefix}create @user` — deployment wizard (node → specs → deploy)\n"
+                f"`{prefix}reinstall @user` — wipe a VM and rebuild it fresh\n"
+                f"`{prefix}repair [@user]` — check a VM and rebuild its console tunnel\n"
+                f"`{prefix}delete vps @user|all` — delete one VM or everything\n"
                 f"`{prefix}renew @user <y|n>` — toggle auto-renew, reset the timer\n"
-                f"`{prefix}vpslist` — every VPS with live status"
+                f"`{prefix}vpslist` — every VM with live status"
             ),
             inline=False,
         )
@@ -95,7 +95,7 @@ class General(commands.Cog):
         )
         embed.add_field(
             name="🔘 Panel buttons",
-            value="**SSHX** browser shell • **SSH** credentials • **START / STOP / RESTART**",
+            value="**VNC** console link • **SSH** credentials • **START / STOP / RESTART**",
             inline=False,
         )
         embed.set_author(name="Miracle VM1")

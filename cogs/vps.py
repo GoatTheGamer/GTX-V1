@@ -1,4 +1,4 @@
-"""VPS lifecycle commands: create wizard, reinstall, manage, ssh, sshx, power."""
+"""VM lifecycle commands: create wizard, reinstall, manage, ssh, vnc, power."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from discord.ext import commands
 from core.checks import is_staff
 from core.config import Node, Settings
 from core.docker_manager import VPSRuntimeError
-from core.distros import DEFAULT_DISTRO, DISTROS, get_distro, image_tag
+from core.distros import DEFAULT_DISTRO, get_distro, image_ref
 from core.provisioning import provision_vps
 from core.store import Store, VPS
 from core.ui import (
@@ -27,7 +27,7 @@ from core.ui import (
     info_embed,
     ok_embed,
     plan_line,
-    sshx_embed,
+    vnc_embed,
     vps_manage_embed,
 )
 from core.utils import (
@@ -78,10 +78,16 @@ def build_container_name(member: discord.Member, store: Store) -> str:
 # ---------------------------------------------------------------------------
 # Create wizard
 # ---------------------------------------------------------------------------
-class SpecsModal(discord.ui.Modal, title="VPS specifications"):
-    ram_input = discord.ui.TextInput(label="RAM (e.g. 4G)", default="4G", max_length=12)
-    disk_input = discord.ui.TextInput(label="Disk (e.g. 40G)", default="40G", max_length=12)
-    cores_input = discord.ui.TextInput(label="CPU cores (e.g. 2)", default="2", max_length=6)
+class SpecsModal(discord.ui.Modal, title="VM specifications"):
+    ram_input = discord.ui.TextInput(
+        label="RAM in GB (1 - 128)", placeholder="e.g. 8G", default="8G", max_length=12
+    )
+    disk_input = discord.ui.TextInput(
+        label="Disk in GB (8 - 500)", placeholder="e.g. 64G", default="64G", max_length=12
+    )
+    cores_input = discord.ui.TextInput(
+        label="CPU cores (1 - 16)", placeholder="e.g. 4", default="4", max_length=6
+    )
 
     def __init__(self, flow: "CreateFlow") -> None:
         super().__init__()
@@ -101,6 +107,13 @@ class SpecsModal(discord.ui.Modal, title="VPS specifications"):
             )
             return
 
+        problems = validate_resources(self.flow.cog.bot.settings, ram, cores, disk)
+        if problems:
+            await interaction.response.send_message(
+                embed=error_embed("Invalid specs", "\n".join(problems)), ephemeral=True
+            )
+            return
+
         self.flow.ram, self.flow.disk, self.flow.cores = ram, disk, cores
         await interaction.response.defer()
         message = interaction.message
@@ -111,7 +124,7 @@ class SpecsModal(discord.ui.Modal, title="VPS specifications"):
 
 
 class CreateFlow(discord.ui.View):
-    """The guided `>create` wizard: node -> software -> specs -> deploy."""
+    """The guided `>create` wizard: node -> specs -> deploy."""
 
     def __init__(self, cog: "VPSCog", author_id: int, member: discord.Member) -> None:
         super().__init__(timeout=600)
@@ -122,9 +135,9 @@ class CreateFlow(discord.ui.View):
         self.nodes: tuple[Node, ...] = settings.nodes
         self.node: str = settings.nodes[0].name
         self.distro: str = DEFAULT_DISTRO
-        self.ram: int = 4096
-        self.disk: int = 40
-        self.cores: int = 2
+        self.ram: int = 8192
+        self.disk: int = 64
+        self.cores: int = 4
         self.renew: bool = True
         self.busy: bool = False
         self._build_components()
@@ -145,31 +158,17 @@ class CreateFlow(discord.ui.View):
             node_select.callback = self._on_node  # type: ignore[assignment]
             self.add_item(node_select)
 
-        distro_select: discord.ui.Select = discord.ui.Select(
-            placeholder="2. Select software",
-            row=1,
-            options=[
-                discord.SelectOption(
-                    label=distro.label,
-                    value=distro.id,
-                    emoji="🐧",
-                    default=distro.id == self.distro,
-                )
-                for distro in DISTROS
-            ],
-        )
-        distro_select.callback = self._on_distro  # type: ignore[assignment]
-        self.add_item(distro_select)
-
     def embed(self) -> discord.Embed:
+        settings = self.cog.bot.settings
         return create_prompt_embed(
             self.member,
-            node=self.cog.bot.settings.node(self.node).label,
+            node=settings.node(self.node).label,
             distro=self.distro,
             ram=self.ram,
             cores=self.cores,
             disk=self.disk,
             renew=self.renew,
+            limits=(settings.ram_max, settings.cpu_max, settings.disk_max),
         )
 
     # -------------------------------------------------------------- callbacks
@@ -183,21 +182,17 @@ class CreateFlow(discord.ui.View):
         self.node = interaction.data["values"][0]  # type: ignore[index]
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
-    async def _on_distro(self, interaction: discord.Interaction) -> None:
-        self.distro = interaction.data["values"][0]  # type: ignore[index]
-        await interaction.response.edit_message(embed=self.embed(), view=self)
-
-    @discord.ui.button(label="Set specs", emoji="⚙️", style=discord.ButtonStyle.primary, row=2)
+    @discord.ui.button(label="Set specs", emoji="⚙️", style=discord.ButtonStyle.primary, row=1)
     async def specs_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.send_modal(SpecsModal(self))
 
-    @discord.ui.button(label="Auto-renew: ON", emoji="🔄", style=discord.ButtonStyle.secondary, row=2)
+    @discord.ui.button(label="Auto-renew: ON", emoji="🔄", style=discord.ButtonStyle.secondary, row=1)
     async def renew_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.renew = not self.renew
         button.label = f"Auto-renew: {'ON' if self.renew else 'OFF'}"
         await interaction.response.edit_message(embed=self.embed(), view=self)
 
-    @discord.ui.button(label="Deploy", emoji="🚀", style=discord.ButtonStyle.success, row=3)
+    @discord.ui.button(label="Deploy", emoji="🚀", style=discord.ButtonStyle.success, row=2)
     async def deploy_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         if self.busy:
             await interaction.response.send_message("Already deploying, hang on…", ephemeral=True)
@@ -229,7 +224,7 @@ class CreateFlow(discord.ui.View):
         self.stop()
         await self.cog.announce_deployment(interaction, vps)
 
-    @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.danger, row=3)
+    @discord.ui.button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.danger, row=2)
     async def cancel_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.stop()
         await interaction.response.edit_message(embed=info_embed("Cancelled", "Nothing was deployed."), view=None)
@@ -239,7 +234,7 @@ class CreateFlow(discord.ui.View):
 # Cog
 # ---------------------------------------------------------------------------
 class VPSCog(commands.Cog):
-    """Everything a VPS owner needs."""
+    """Everything a VM owner needs."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
@@ -247,7 +242,7 @@ class VPSCog(commands.Cog):
 
     # ---------------------------------------------------------------- helpers
     def spawn(self, coro) -> None:
-        """Run provisioning in the background and keep a reference to it."""
+        """Run boot-watching in the background and keep a reference to it."""
         task = asyncio.create_task(coro)
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -256,23 +251,23 @@ class VPSCog(commands.Cog):
         target = member or ctx.author
         if member is not None and member.id != ctx.author.id and not self.bot.is_staff(ctx.author):
             await ctx.reply(
-                embed=error_embed("Not allowed", "Only staff can target another member's VPS."),
+                embed=error_embed("Not allowed", "Only staff can target another member's VM."),
                 mention_author=False,
             )
             return None
         vps = self.bot.store.vps_for(target.id)
         if vps is None:
             if target.id == ctx.author.id:
-                message = "You don't own a VPS yet. Ask the staff team to deploy one for you."
+                message = "You don't own a VM yet. Ask the staff team to deploy one for you."
             else:
-                message = f"{target.mention} doesn't own a VPS."
-            await ctx.reply(embed=error_embed("No VPS found", message), mention_author=False)
+                message = f"{target.mention} doesn't own a VM."
+            await ctx.reply(embed=error_embed("No VM found", message), mention_author=False)
             return None
         return vps
 
-    async def _cleanup_failed(self, name: str, node: str) -> None:
+    async def _cleanup_failed(self, name: str, node: str, volume: str = "") -> None:
         try:
-            await self.bot.docker.remove(name, node)
+            await self.bot.docker.remove(name, node, volume=volume or None)
         except VPSRuntimeError:
             log.warning("Could not clean up failed deployment %s", name, exc_info=True)
 
@@ -314,24 +309,25 @@ class VPSCog(commands.Cog):
             disk=disk,
             renew=renew,
             root_pass=random_password(20),
-            ssh_port=0,
+            vnc_pass=random_password(16),
             distro=get_distro(distro).id,
             node=settings.node(node).name,
-            image=image_tag(distro),
+            image=image_ref(distro),
+            volume=f"{name}-vm",
             created_at=iso(created_at),
             expires_at=iso(created_at + timedelta(days=settings.vps_ttl_days)),
         )
 
     async def _boot(self, vps: VPS) -> tuple[bool, str]:
-        """Allocate a port + create the container. Returns (ok, error)."""
+        """Allocate the three ports + create the VM. Returns (ok, error)."""
         try:
-            vps.ssh_port = await self.bot.docker.allocate_ssh_port(vps.node)
+            vps.ssh_port, vps.vnc_port, vps.web_port = await self.bot.docker.allocate_ports(vps.node)
             await self.bot.docker.create(vps)
         except VPSRuntimeError as exc:
-            await self._cleanup_failed(vps.name, vps.node)
+            await self._cleanup_failed(vps.name, vps.node, vps.volume)
             return False, str(exc)
         except Exception:
-            await self._cleanup_failed(vps.name, vps.node)
+            await self._cleanup_failed(vps.name, vps.node, vps.volume)
             log.exception("Unexpected failure while creating %s", vps.name)
             return False, "Unexpected error. Check the bot logs."
         await self.bot.store.add(vps)
@@ -349,7 +345,7 @@ class VPSCog(commands.Cog):
         disk: int,
         renew: bool,
     ) -> tuple[VPS | None, str]:
-        """Validate, build and boot a VPS. Used by the create wizard."""
+        """Validate and boot a VM. Used by the create wizard."""
         settings = self.bot.settings
         problems = validate_resources(settings, ram, cores, disk)
         if problems:
@@ -384,15 +380,15 @@ class VPSCog(commands.Cog):
         except discord.Forbidden:
             log.info("Could not DM credentials to %s", member.id)
 
-        if settings.tools_auto_install:
-            self.spawn(provision_vps(self.bot, vps, start_sshx=True, notify=True))
+        self.spawn(provision_vps(self.bot, vps, notify=True))
         return vps, ""
 
     async def announce_deployment(self, interaction: discord.Interaction, vps: VPS) -> None:
         member = self.bot.get_user(vps.owner_id) or interaction.user
         embed = ok_embed(
-            "✅ VPS deployed",
-            f"`{vps.name}` is booting for {member.mention} on **{self.bot.settings.node(vps.node).label}**.",
+            "✅ VM deployed",
+            f"`{vps.name}` is booting for {member.mention} on "
+            f"**{self.bot.settings.node(vps.node).label}**.",
         )
         embed.add_field(name="💿 Software", value=get_distro(vps.distro).label, inline=True)
         embed.add_field(name="⚙️ Plan", value=plan_line(vps), inline=True)
@@ -401,10 +397,10 @@ class VPSCog(commands.Cog):
             value="Auto-renew **on**" if vps.renew else f"Expires {_when(vps)}",
             inline=True,
         )
-        embed.add_field(name="🌐 SSH port", value=f"`{vps.ssh_port}`", inline=True)
+        embed.add_field(name="🔐 SSH port", value=f"`{vps.ssh_port}`", inline=True)
+        embed.add_field(name="🖥️ VNC port", value=f"`{vps.vnc_port}`", inline=True)
         embed.add_field(name="⏳ Booting", value="~30 seconds", inline=True)
-        embed.add_field(name="🛠️ Tools", value="sshx installing in the background", inline=True)
-        embed.set_footer(text="Credentials are sent by DM — use >ssh to resend them.")
+        embed.set_footer(text="Credentials are sent by DM — press VNC for a console link.")
         await interaction.followup.send(embed=embed, view=ManageView(self.bot, vps.name))
 
     @commands.command(
@@ -418,7 +414,7 @@ class VPSCog(commands.Cog):
     @commands.cooldown(2, 90, commands.BucketType.user)
     async def create(self, ctx: commands.Context, member: discord.Member) -> None:
         if member.bot:
-            await ctx.reply(embed=error_embed("Invalid owner", "Bots can't own a VPS."), mention_author=False)
+            await ctx.reply(embed=error_embed("Invalid owner", "Bots can't own a VM."), mention_author=False)
             return
 
         existing = self.bot.store.vps_for(member.id)
@@ -443,18 +439,18 @@ class VPSCog(commands.Cog):
     @is_staff()
     @commands.cooldown(2, 120, commands.BucketType.user)
     async def reinstall(self, ctx: commands.Context, member: discord.Member) -> None:
-        """Wipe a VPS and give the same member a brand new one."""
+        """Wipe a VM and give the same member a brand new one."""
         vps = self.bot.store.vps_for(member.id)
         if vps is None:
             await ctx.reply(
-                embed=error_embed("No VPS found", f"{member.mention} doesn't own a VPS."),
+                embed=error_embed("No VM found", f"{member.mention} doesn't own a VM."),
                 mention_author=False,
             )
             return
 
         confirm = ConfirmView(ctx.author.id, confirm_label="Reinstall")
         embed = error_embed(
-            "♻️ Reinstall this VPS?",
+            "♻️ Reinstall this VM?",
             f"`{vps.name}` will be deleted **with all of its data** and rebuilt from scratch "
             "with new passwords and new ports.\n\n"
             f"**Owner:** {member.mention}\n"
@@ -491,7 +487,7 @@ class VPSCog(commands.Cog):
         ok, error = await self._boot(fresh)
         if not ok:
             await message.edit(
-                embed=error_embed("Reinstall failed", f"{error}\nThe old VPS is already gone."),
+                embed=error_embed("Reinstall failed", f"{error}\nThe old VM is already gone."),
                 view=None,
             )
             return
@@ -499,7 +495,7 @@ class VPSCog(commands.Cog):
         dm_ok = True
         try:
             await member.send(
-                embed=info_embed("♻️ Your VPS was reinstalled", f"`{fresh.name}` is fresh and booting.")
+                embed=info_embed("♻️ Your VM was reinstalled", f"`{fresh.name}` is fresh and booting.")
             )
             await member.send(embed=credentials_embed(fresh, self.bot.settings))
         except discord.Forbidden:
@@ -511,7 +507,8 @@ class VPSCog(commands.Cog):
         )
         embed.add_field(name="💿 Software", value=get_distro(fresh.distro).label, inline=True)
         embed.add_field(name="⚙️ Plan", value=plan_line(fresh), inline=True)
-        embed.add_field(name="🌐 SSH port", value=f"`{fresh.ssh_port}`", inline=True)
+        embed.add_field(name="🔐 SSH port", value=f"`{fresh.ssh_port}`", inline=True)
+        embed.add_field(name="🖥️ VNC port", value=f"`{fresh.vnc_port}`", inline=True)
         embed.add_field(
             name="📬 Credentials",
             value="sent by DM" if dm_ok else "could not be delivered (DMs closed)",
@@ -519,8 +516,7 @@ class VPSCog(commands.Cog):
         )
         await message.edit(embed=embed, view=ManageView(self.bot, fresh.name))
 
-        if self.bot.settings.tools_auto_install:
-            self.spawn(provision_vps(self.bot, fresh, start_sshx=True, notify=True))
+        self.spawn(provision_vps(self.bot, fresh, notify=True))
 
     # ---------------------------------------------------------------- manage
     @commands.command(name="manage", aliases=["panel", "control"])
@@ -539,7 +535,7 @@ class VPSCog(commands.Cog):
         vps = self.bot.store.vps_for(ctx.author.id)
         if vps is None:
             await ctx.reply(
-                embed=error_embed("No VPS found", "You don't own a VPS yet. Ask the staff team to deploy one."),
+                embed=error_embed("No VM found", "You don't own a VM yet. Ask the staff team to deploy one."),
                 mention_author=False,
             )
             return
@@ -561,49 +557,66 @@ class VPSCog(commands.Cog):
         target = member or ctx.author
         if await self._dm(ctx, target, credentials_embed(vps, self.bot.settings)):
             await ctx.reply(
-                embed=ok_embed("📬 Sent", f"SSH credentials were sent to {target.mention}'s DMs."),
+                embed=ok_embed("📬 Sent", f"SSH + VNC credentials were sent to {target.mention}'s DMs."),
                 mention_author=False,
             )
 
-    @commands.command(name="sshx", aliases=["share", "terminal"])
+    # ------------------------------------------------------------------- vnc
+    @commands.command(name="vnc", aliases=["console", "screen"])
     @commands.guild_only()
     @commands.cooldown(2, 45, commands.BucketType.user)
-    async def sshx(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def vnc(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Install cloudflared inside the VM and open a public console tunnel."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
         target = member or ctx.author
         async with ctx.typing():
             try:
-                url = await self.bot.docker.start_sshx(vps.name, vps.node)
+                url = await self.bot.docker.start_vnc_tunnel(vps.name, vps.node)
             except VPSRuntimeError as exc:
-                await ctx.reply(embed=error_embed("sshx failed", str(exc)), mention_author=False)
+                await ctx.reply(embed=error_embed("VNC tunnel failed", str(exc)), mention_author=False)
                 return
-            await self.bot.store.update(vps.name, sshx_url=url, tools_ready=True)
-        if await self._dm(ctx, target, sshx_embed(vps, url)):
+            await self.bot.store.update(vps.name, vnc_url=url, vnc_url_at=utcnow().isoformat())
+            vps.vnc_url = url
+        if await self._dm(ctx, target, vnc_embed(vps, url, self.bot.settings)):
             await ctx.reply(
-                embed=ok_embed("🔗 sshx ready", f"The browser terminal link was sent to {target.mention}'s DMs."),
+                embed=ok_embed(
+                    "🖥️ Console ready",
+                    f"The VNC link was sent to {target.mention}'s DMs.\n"
+                    "-# Quick tunnels are temporary — run the command again for a fresh link.",
+                ),
                 mention_author=False,
             )
 
-    @commands.command(name="repair", aliases=["fix", "fixsshx", "reinstalltools"])
+    @commands.command(name="repair", aliases=["fix", "fixvnc", "reinstalltools"])
     @commands.guild_only()
     @is_staff()
     @commands.cooldown(2, 60, commands.BucketType.user)
     async def repair(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Reinstall sshx inside a VPS (the fix for 'sshx not creating')."""
+        """Check a VM and rebuild its console tunnel."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
         async with ctx.typing():
-            result = await provision_vps(self.bot, vps, start_sshx=True, notify=False)
-        if result.installed and not result.errors:
-            embed = ok_embed("🛠️ Tools repaired", f"sshx was reinstalled inside `{vps.name}`.")
-            if result.sshx_url:
-                embed.add_field(name="sshx link", value=f"[open]({result.sshx_url})", inline=False)
-        else:
-            lines = result.errors or ["the installer produced no result"]
-            embed = error_embed("Repair did not finish", truncate("\n".join(lines), 1500))
+            result = await provision_vps(self.bot, vps, notify=False, timeout=20.0)
+            if result.running:
+                try:
+                    url = await self.bot.docker.start_vnc_tunnel(vps.name, vps.node)
+                except VPSRuntimeError as exc:
+                    await ctx.reply(
+                        embed=error_embed("Console tunnel failed", str(exc)), mention_author=False
+                    )
+                    return
+                await self.bot.store.update(vps.name, vnc_url=url, vnc_url_at=utcnow().isoformat())
+                vps.vnc_url = url
+                embed = ok_embed("🛠️ VM repaired", f"`{vps.name}` is online and the console tunnel is up.")
+                embed.add_field(name="Console", value=f"[open VNC]({url})", inline=False)
+            else:
+                embed = error_embed(
+                    "Repair did not finish",
+                    truncate("\n".join(result.errors) or f"state: {result.status}", 1500),
+                )
         await ctx.reply(embed=embed, mention_author=False)
 
     # -------------------------------------------------------------- lifecycle
@@ -623,7 +636,7 @@ class VPSCog(commands.Cog):
             "stop": "The disk is kept, so data stays intact.",
             "restart": "It should be reachable again in ~30 seconds.",
         }
-        embed = ok_embed(f"✅ VPS {done}", f"`{vps.name}` was {done}. {notes.get(action, '')}")
+        embed = ok_embed(f"✅ VM {done}", f"`{vps.name}` was {done}. {notes.get(action, '')}")
         await ctx.reply(embed=embed, mention_author=False)
 
     @commands.command(name="start", aliases=["boot"])

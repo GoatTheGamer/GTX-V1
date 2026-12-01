@@ -1,39 +1,41 @@
-"""The "make it genuinely ready" routine shared by create, reinstall and the
-background maintenance loop.
+"""The "make sure it really came up" routine shared by create, reinstall and
+`>repair`.
 
-A container that has just started is not yet useful: the root password has to
-be applied and sshx has to be installed inside it.  Doing that in the
-background keeps `>create` instant and means a VPS is always one click away
-from a working browser terminal.
+Every VM is deployed by the same image, so there is nothing to install inside
+it: the container applies the root password and the VNC password itself.  All
+this module does is watch the machine until it is running, remember its state
+and (optionally) tell the owner it is ready.
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 import discord
 
-from core.docker_manager import VPSRuntimeError
 from core.store import VPS
-from core.ui import info_embed, vps_ready_embed
+from core.ui import vps_ready_embed
 
 if TYPE_CHECKING:  # pragma: no cover
     from bot import MiracleVM
 
 log = logging.getLogger("miracle.provision")
 
+BOOT_TIMEOUT = 90.0
+
 
 @dataclass
 class ProvisionResult:
-    installed: bool = False
-    sshx_url: str | None = None
+    running: bool = False
+    status: str = "unknown"
     errors: list[str] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
-        return self.installed and not self.errors
+        return self.running and not self.errors
 
 
 async def notify_owner(bot: "MiracleVM", vps: VPS, embed: discord.Embed) -> bool:
@@ -46,54 +48,40 @@ async def notify_owner(bot: "MiracleVM", vps: VPS, embed: discord.Embed) -> bool
         return False
 
 
+async def wait_running(
+    bot: "MiracleVM", vps: VPS, *, timeout: float = BOOT_TIMEOUT
+) -> ProvisionResult:
+    """Poll the container until Docker reports it running."""
+    result = ProvisionResult()
+    elapsed = 0.0
+    while elapsed < timeout:
+        status = await bot.docker.status(vps.name, vps.node)
+        result.status = status
+        if status == "running":
+            result.running = True
+            break
+        if status in {"missing", "dead"}:
+            break
+        await asyncio.sleep(3.0)
+        elapsed += 3.0
+    if not result.running:
+        result.errors.append(
+            f"The machine is `{result.status}` instead of running. "
+            "Check the container log on the host: `docker logs " + vps.name + "`."
+        )
+    await bot.store.update(vps.name, last_state=result.status)
+    return result
+
+
 async def provision_vps(
     bot: "MiracleVM",
     vps: VPS,
     *,
-    start_sshx: bool = True,
     notify: bool = False,
+    timeout: float = BOOT_TIMEOUT,
 ) -> ProvisionResult:
-    """Apply the root password, install sshx and optionally start it."""
-
-    result = ProvisionResult()
-
-    try:
-        await bot.docker.set_root_password(vps.name, vps.node, vps.root_pass)
-    except VPSRuntimeError as exc:
-        # Not fatal: the password is also applied on the next maintenance pass.
-        log.warning("Could not set the root password for %s: %s", vps.name, exc)
-
-    try:
-        await bot.docker.install_tools(vps.name, vps.node)
-    except VPSRuntimeError as exc:
-        log.warning("Tool install failed for %s: %s", vps.name, exc)
-        result.errors.append(str(exc))
-        return result
-
-    result.installed = True
-    await bot.store.update(vps.name, tools_ready=True)
-
-    if start_sshx:
-        try:
-            result.sshx_url = await bot.docker.start_sshx(vps.name, vps.node)
-        except VPSRuntimeError as exc:
-            log.warning("sshx failed for %s: %s", vps.name, exc)
-            result.errors.append(str(exc))
-        else:
-            await bot.store.update(vps.name, sshx_url=result.sshx_url)
-
-    if notify:
-        if result.sshx_url:
-            await notify_owner(bot, vps, vps_ready_embed(vps, result.sshx_url))
-        elif result.installed:
-            await notify_owner(
-                bot,
-                vps,
-                info_embed(
-                    "Your VPS is ready",
-                    f"`{vps.name}` is online. Open the panel with `>manage` and use the "
-                    "**SSHX** button for a browser terminal.",
-                ),
-            )
-
+    """Wait for the VM to be up and optionally DM the owner."""
+    result = await wait_running(bot, vps, timeout=timeout)
+    if notify and result.running:
+        await notify_owner(bot, vps, vps_ready_embed(vps, bot.settings))
     return result

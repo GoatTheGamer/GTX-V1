@@ -109,12 +109,13 @@ class Settings:
     disk_min: int
     disk_max: int
     ssh_port_base: int
+    vnc_port_base: int
+    web_port_base: int
     port_span: int
     guild_id: int | None
-    tools_auto_install: bool
-    bootstrap_script: str | None
     nodes: tuple[Node, ...]
     default_distro: str
+    tunnel_url_ttl: int
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -125,12 +126,13 @@ class Settings:
         except ValueError as exc:
             raise RuntimeError(f"BOT_OWNER_ID must be a Discord user ID, got {raw_owner!r}") from exc
 
-        ram_min = _env_int("RAM_MIN", 512)
-        ram_max = _env_int("RAM_MAX", 32768)
+        # Sellable plans: 1 GB .. 128 GB RAM, 1 .. 16 cores, 8 .. 500 GB disk.
+        ram_min = _env_int("RAM_MIN", 1024)
+        ram_max = _env_int("RAM_MAX", 128 * 1024)
         cpu_min = _env_int("CPU_MIN", 1)
         cpu_max = _env_int("CPU_MAX", 16)
         disk_min = _env_int("DISK_MIN", 8)
-        disk_max = _env_int("DISK_MAX", 512)
+        disk_max = _env_int("DISK_MAX", 500)
         if ram_min >= ram_max or cpu_min >= cpu_max or disk_min >= disk_max:
             raise RuntimeError("Resource MIN values must be smaller than MAX values.")
 
@@ -148,13 +150,14 @@ class Settings:
             cpu_max=cpu_max,
             disk_min=disk_min,
             disk_max=disk_max,
-            ssh_port_base=_env_int("SSH_PORT_BASE", 20000),
-            port_span=_env_int("PORT_SPAN", 1000),
+            ssh_port_base=_env_int("SSH_PORT_BASE", 22000),
+            vnc_port_base=_env_int("VNC_PORT_BASE", 32000),
+            web_port_base=_env_int("WEB_PORT_BASE", 34000),
+            port_span=max(10, _env_int("PORT_SPAN", 1000)),
             guild_id=_env_optional_int("GUILD_ID"),
-            tools_auto_install=_env_bool("TOOLS_AUTO_INSTALL", True),
-            bootstrap_script=_env("BOOTSTRAP_SCRIPT", "") or None,
             nodes=_parse_nodes(_env("NODES", "main")),
             default_distro=_env("DEFAULT_DISTRO", DEFAULT_DISTRO),
+            tunnel_url_ttl=max(5, _env_int("TUNNEL_URL_TTL_MIN", 720)),
         )
 
     @property

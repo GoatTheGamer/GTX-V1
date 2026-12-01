@@ -10,13 +10,13 @@ services:
       # The bot drives the host Docker daemon through this socket. It is root
       # equivalent on the host, so keep the bot in a trusted environment.
       - /var/run/docker.sock:/var/run/docker.sock
-      # VPS records + passwords survive container rebuilds.
+      # VM records + passwords survive container rebuilds.
       - ./data:/app/data
       # Remote nodes (NODES=name=tcp://...) need no extra mounts. If you use a
       # second local socket, mount it here and point NODES at that path:
       # - /run/docker2.sock:/run/docker2.sock
-    # Customer VPS containers run privileged so systemd can manage units.
-    # That is decided per VPS, not here.
+    # The VMs themselves need /dev/kvm; that is requested per VM by the bot,
+    # not here. This container only talks to the Docker socket.
     stop_grace_period: 20s
     logging:
       driver: json-file

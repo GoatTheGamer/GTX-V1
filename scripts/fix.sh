@@ -2,142 +2,111 @@
 # ===========================================================================
 #  Miracle VM1 - fix.sh
 #
-#  One command that repairs sshx inside your VPS containers.
-#  Run it on the Docker HOST (the machine running the bot), not inside a VPS.
-#  Works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch.
+#  Host-side repair tool for the VMs the bot manages.
 #
-#    ./scripts/fix.sh                  # install sshx in every VPS
-#    ./scripts/fix.sh --live           # install, then start sshx + print links
-#    ./scripts/fix.sh --live gtx-abc-1234
-#                                      # same, but only for named containers
-#    ./scripts/fix.sh --rebuild        # rebuild + restart the bot container too
-#    ./scripts/fix.sh --list           # show the VPS containers it can see
+#    ./scripts/fix.sh --list              # every VM, its ports and its state
+#    ./scripts/fix.sh --tunnel            # rebuild every console tunnel
+#    ./scripts/fix.sh --tunnel <name>     # rebuild one console tunnel
+#    ./scripts/fix.sh --logs <name>       # last 40 lines of the container log
+#    ./scripts/fix.sh --rebuild           # rebuild + restart the bot itself
 #
-#  Alpine prerequisites:
-#    apk add docker docker-cli-compose
-#    rc-update add docker default && rc-service docker start
+#  Works on Alpine (busybox ash), Debian/Ubuntu, Fedora and Arch - POSIX sh.
 # ===========================================================================
 set -eu
 
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-BOOTSTRAP="${SCRIPT_DIR}/bootstrap-vps.sh"
-ACTION="install"
-REBUILD=0
-LIST_ONLY=0
-TARGETS=""
+ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
+BOT_NAME="miracle-vm1"
+TUNNEL_SCRIPT="$SCRIPT_DIR/vnc-tunnel.sh"
+
+say() { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+warn() { printf 'warning: %s\n' "$*" >&2; }
+die() { printf 'error: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'
     exit "${1:-0}"
 }
 
-for arg in "$@"; do
-    case "$arg" in
-        -h | --help) usage 0 ;;
-        --live | --start) ACTION="all" ;;
-        --install) ACTION="install" ;;
-        --rebuild) REBUILD=1 ;;
-        --list) LIST_ONLY=1 ;;
-        -*) echo "unknown option: $arg" >&2; usage 1 ;;
-        *) TARGETS="$TARGETS $arg" ;;
-    esac
-done
+[ -f "$TUNNEL_SCRIPT" ] || die "scripts/vnc-tunnel.sh is missing next to this script"
 
-if ! command -v docker >/dev/null 2>&1; then
-    echo "error: the docker CLI is not installed on this machine." >&2
-    echo "       Alpine: apk add docker docker-cli-compose" >&2
-    exit 1
-fi
-
-if ! docker info >/dev/null 2>&1; then
-    echo "error: cannot talk to the Docker daemon (try: sudo ./scripts/fix.sh)" >&2
-    exit 1
-fi
-
-if [ ! -f "$BOOTSTRAP" ]; then
-    echo "error: ${BOOTSTRAP} is missing. Run this script from the GTX-V1 folder." >&2
-    exit 1
-fi
-
-# Prefer the bot's label, fall back to anything named gtx-*.
-find_containers() {
-    labeled=$(docker ps -a --filter "label=miracle.vps=1" --format '{{.Names}}' 2>/dev/null || true)
-    if [ -n "$labeled" ]; then
-        printf '%s\n' "$labeled"
+compose() {
+    if docker compose version >/dev/null 2>&1; then
+        docker compose -f "$ROOT/docker-compose.yml" "$@"
+    elif command -v docker-compose >/dev/null 2>&1; then
+        docker-compose -f "$ROOT/docker-compose.yml" "$@"
     else
-        docker ps -a --format '{{.Names}}' 2>/dev/null | grep -E '^gtx-' || true
+        die "docker compose is not installed (Alpine: apk add docker-cli-compose)"
     fi
 }
 
-if [ -n "$TARGETS" ]; then
-    CONTAINERS="$TARGETS"
-else
-    CONTAINERS=$(find_containers)
-fi
+vms() {
+    docker ps -a --filter 'label=miracle.vps=1' --format '{{.Names}}'
+}
 
-if [ -z "$CONTAINERS" ]; then
-    echo "No VPS containers found. Deploy one with '>create' first."
-    [ "$REBUILD" -eq 1 ] || exit 0
-fi
+state_of() {
+    docker inspect -f '{{.State.Status}}' "$1" 2>/dev/null || echo missing
+}
 
-if [ "$LIST_ONLY" -eq 1 ]; then
-    echo "VPS containers:"
-    for name in $CONTAINERS; do
-        state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)
-        printf '  %-32s %s\n' "$name" "$state"
+port_of() {
+    # port_of <container> <container-port>
+    docker inspect -f "{{with index .NetworkSettings.Ports \"$2/tcp\"}}{{(index . 0).HostPort}}{{end}}" \
+        "$1" 2>/dev/null || true
+}
+
+list_vms() {
+    step "Managed VMs"
+    found=0
+    for name in $(vms); do
+        found=1
+        state=$(state_of "$name")
+        ssh=$(port_of "$name" 2222)
+        vnc=$(port_of "$name" 6080)
+        web=$(port_of "$name" 8006)
+        say "  $name"
+        say "    state : $state"
+        say "    ports : ssh ${ssh:-?} / vnc ${vnc:-?} / web ${web:-?}"
     done
-    exit 0
-fi
+    [ "$found" -eq 1 ] || say "  (no VMs deployed yet)"
+}
 
-echo "Miracle VM1 repair - action: ${ACTION}"
-echo "Using bootstrap: ${BOOTSTRAP}"
-echo
+tunnel_one() {
+    name=$1
+    [ "$(state_of "$name")" = "running" ] || { warn "$name is not running, skipped"; return 0; }
+    step "Console tunnel for $name"
+    docker exec "$name" /bin/sh -c "$(cat "$TUNNEL_SCRIPT")" miracle-vnc 6080 2>/dev/null \
+        | grep 'MIRACLE_VNC_URL=' \
+        || warn "no link came back from $name"
+}
 
-FAILED=0
-for name in $CONTAINERS; do
-    state=$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)
-    if [ "$state" != "running" ]; then
-        echo "== ${name}: ${state}, starting it first"
-        if ! docker start "$name" >/dev/null 2>&1; then
-            echo "   could not start ${name}, skipping"
-            FAILED=1
-            continue
-        fi
-        sleep 3
+tunnel_all() {
+    if [ "$#" -gt 0 ]; then
+        tunnel_one "$1"
+        return 0
     fi
-
-    echo "== ${name}"
-    output=$(docker exec -i -e MIRACLE_ACTION="$ACTION" "$name" sh -s <"$BOOTSTRAP" 2>&1 || true)
-    printf '%s\n' "$output" | while IFS= read -r line; do
-        case "$line" in
-            MIRACLE_SSHX_URL=*) printf '   sshx       : %s\n' "${line#*=}" ;;
-            MIRACLE_SSHX_BIN=*) printf '   sshx binary: %s\n' "${line#*=}" ;;
-            MIRACLE_SSHX_ERROR=*) printf '   sshx error : %s\n' "${line#*=}" ;;
-            MIRACLE_TIME=*) ;;
-            *) ;;
-        esac
+    for name in $(vms); do
+        tunnel_one "$name"
     done
+}
 
-    if printf '%s' "$output" | grep -q 'MIRACLE_DONE=1'; then
-        printf '   done\n\n'
-    else
-        printf '   FAILED (container shell did not run the bootstrap)\n\n'
-        FAILED=1
-    fi
-done
-
-if [ "$REBUILD" -eq 1 ]; then
-    echo "== rebuilding the bot container"
-    if docker compose version >/dev/null 2>&1; then
-        (cd "${SCRIPT_DIR}/.." && docker compose up -d --build)
-    else
-        (cd "${SCRIPT_DIR}/.." && docker-compose up -d --build)
-    fi
-fi
-
-if [ "$FAILED" -eq 1 ]; then
-    echo "Finished with problems. Check the errors above."
-    exit 1
-fi
-
-echo "All done. In Discord run '>sshx' or press the SSHX button to get a fresh link."
+case "${1:-}" in
+    "" | -h | --help) usage 0 ;;
+    --list | list) list_vms ;;
+    --tunnel | tunnel)
+        shift
+        tunnel_all "$@"
+        ;;
+    --logs | logs)
+        shift
+        [ "$#" -ge 1 ] || die "usage: ./scripts/fix.sh --logs <name>"
+        docker logs --tail=40 "$1" 2>&1
+        ;;
+    --rebuild | rebuild)
+        step "Rebuilding $BOT_NAME"
+        compose up -d --build
+        ;;
+    *)
+        die "unknown option: $1 (try --help)"
+        ;;
+esac

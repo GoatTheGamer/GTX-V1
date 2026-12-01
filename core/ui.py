@@ -59,7 +59,7 @@ def set_brand_icon(url: Optional[str]) -> None:
 
 def _brand(embed: discord.Embed, *, thumbnail: bool = True) -> discord.Embed:
     embed.set_author(name="Miracle VM1", icon_url=BRAND_ICON)
-    embed.set_footer(text="Miracle VM1 • Premium VPS")
+    embed.set_footer(text="Miracle VM1 • Premium KVM VPS")
     embed.timestamp = utcnow()
     if thumbnail and BRAND_ICON:
         embed.set_thumbnail(url=BRAND_ICON)
@@ -110,6 +110,18 @@ def renewal_text(vps: VPS) -> str:
     return f"⏸️ Auto-renew **off**\nexpires {_timestamp(expires)}{suffix}"
 
 
+def plan_line(vps: VPS) -> str:
+    return f"{_ram(vps)} • {vps.cores} vCPU • {vps.disk} GB NVMe"
+
+
+def ssh_command(vps: VPS, settings: "Settings") -> str:
+    return f"ssh -p {vps.ssh_port} root@{settings.display_host}"
+
+
+def vnc_address(vps: VPS, settings: "Settings") -> str:
+    return f"http://{settings.display_host}:{vps.vnc_port}/vnc.html"
+
+
 # ---------------------------------------------------------------------------
 # Embeds
 # ---------------------------------------------------------------------------
@@ -126,106 +138,117 @@ def vps_manage_embed(vps: VPS, status: str, settings: "Settings") -> discord.Emb
     embed = discord.Embed(
         title=f"{icon} {vps.name}",
         description=(
-            f"**{word}** · {distro_label(vps.distro)}\n"
+            f"### {word}\n"
+            f"> **{distro_label(vps.distro)}** · KVM hardware virtualisation\n"
             f"{DIVIDER}\n"
-            "-# Use the buttons below to control this VPS."
+            "-# Control this machine with the buttons below."
         ),
         color=color,
     )
     embed.add_field(name="👤 Owner", value=f"<@{vps.owner_id}>", inline=True)
     embed.add_field(
-        name="⚙️ Resources",
-        value=f"**{_ram(vps)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB SSD",
+        name="⚙️ Plan",
+        value=f"**{_ram(vps)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB disk",
         inline=True,
     )
     embed.add_field(
-        name="🧩 Software",
-        value=f"**{distro_label(vps.distro)}**\nnode `{settings.node(vps.node).label}`",
+        name="🛰️ Node",
+        value=f"`{settings.node(vps.node).label}`\n🌍 `{settings.display_host}`",
+        inline=True,
+    )
+    embed.add_field(
+        name="🌐 Ports",
+        value=f"SSH `{vps.ssh_port}`\nVNC `{vps.vnc_port}`\nWeb `{vps.web_port}`",
         inline=True,
     )
     embed.add_field(name="🔄 Renewal", value=renewal_text(vps), inline=True)
-    embed.add_field(name="🌐 SSH port", value=f"`{vps.ssh_port}`", inline=True)
     embed.add_field(name="📅 Created", value=_timestamp(vps.created_dt()), inline=True)
     embed.add_field(
         name="🔐 Quick connect",
-        value=f"```bash\nssh -p {vps.ssh_port} root@{settings.display_host}\n```",
+        value=f"```bash\n{ssh_command(vps, settings)}\n```",
         inline=False,
     )
-    if vps.sshx_url:
-        embed.add_field(
-            name="🔗 Live session",
-            value=f"[sshx browser terminal]({vps.sshx_url})",
-            inline=False,
-        )
+    vnc_value = vnc_address(vps, settings)
+    if vps.vnc_url:
+        vnc_value = f"[open in your browser]({vps.vnc_url}) · tunnel"
+    embed.add_field(name="🖥️ Console", value=vnc_value, inline=False)
     return _brand(embed)
 
 
 def credentials_embed(vps: VPS, settings: "Settings") -> discord.Embed:
     embed = discord.Embed(
-        title="🔐 Your VPS credentials",
+        title="🔐 Your VM credentials",
         description=(
             f"Private delivery for `{vps.name}`.\n"
             f"{DIVIDER}\n"
-            "-# Delete this message once you have saved the password."
+            "-# Delete this message once the passwords are saved."
         ),
         color=COLOR_BRAND,
     )
     embed.add_field(
         name="🖥️ SSH",
-        value=f"```bash\nssh -p {vps.ssh_port} root@{settings.display_host}\n```",
+        value=f"```bash\n{ssh_command(vps, settings)}\n```",
         inline=False,
     )
     embed.add_field(
-        name="🗝️ Login",
-        value=f"```yaml\nuser: root\npassword: {vps.root_pass}\n```",
+        name="🔗 SSH login",
+        value=f"```yaml\nhost: {settings.display_host}\nport: {vps.ssh_port}\nuser: root\npassword: {vps.root_pass}\n```",
         inline=False,
     )
     embed.add_field(
-        name="⚙️ Plan",
-        value=f"{_ram(vps)} RAM • {vps.cores} vCPU • {vps.disk} GB disk",
+        name="🖥️ VNC console",
+        value=f"```yaml\nurl: {vnc_address(vps, settings)}\nport: {vps.vnc_port}\nuser: (none)\npassword: {vps.vnc_pass}\n```",
         inline=False,
     )
+    embed.add_field(name="⚙️ Plan", value=plan_line(vps), inline=False)
     embed.add_field(name="💿 Software", value=distro_label(vps.distro), inline=True)
     embed.add_field(name="🛰️ Node", value=f"`{settings.node(vps.node).label}`", inline=True)
-    embed.add_field(name="🐧 systemd", value="enabled", inline=True)
+    embed.add_field(name="🔒 Isolation", value="own kernel, own disk", inline=True)
     return _brand(embed)
 
 
-def sshx_embed(vps: VPS, url: str) -> discord.Embed:
+def vnc_embed(vps: VPS, url: str, settings: "Settings") -> discord.Embed:
     embed = discord.Embed(
-        title="🔗 sshx terminal ready",
+        title="🖥️ VNC console ready",
         description=(
-            f"Browser shell for `{vps.name}`.\n"
+            f"Secure browser console for `{vps.name}`.\n"
             f"{DIVIDER}\n"
-            "-# Anyone with this link can use this shell — keep it private."
+            "-# Anyone with this link can use the screen — keep it private.\n"
+            "-# Quick tunnels are temporary: press **VNC** again for a fresh link."
         ),
         color=COLOR_OK,
     )
-    embed.add_field(name="Terminal link", value=f"[Open sshx]({url})\n`{url}`", inline=False)
+    embed.add_field(name="Console link", value=f"[Open VNC]({url})\n`{url}`", inline=False)
+    embed.add_field(name="VNC password", value=f"`{vps.vnc_pass}`", inline=True)
+    embed.add_field(name="Local console", value=vnc_address(vps, settings), inline=True)
     return _brand(embed)
 
 
-def vps_ready_embed(vps: VPS, url: str | None) -> discord.Embed:
+def vps_ready_embed(vps: VPS, settings: "Settings") -> discord.Embed:
     embed = discord.Embed(
-        title="✨ Your VPS is fully ready",
+        title="✨ Your VM is fully ready",
         description=(
-            f"`{vps.name}` finished booting and the remote tools are installed.\n"
+            f"`{vps.name}` booted Debian 13 and is accepting connections.\n"
             f"{DIVIDER}"
         ),
         color=COLOR_BRAND,
     )
-    embed.add_field(
-        name="⚙️ Plan",
-        value=f"{_ram(vps)} RAM • {vps.cores} vCPU • {vps.disk} GB disk",
-        inline=True,
-    )
+    embed.add_field(name="⚙️ Plan", value=plan_line(vps), inline=True)
     embed.add_field(name="💿 Software", value=distro_label(vps.distro), inline=True)
     embed.add_field(name="🔄 Renewal", value=renewal_text(vps), inline=True)
-    if url:
-        embed.add_field(name="🔗 Browser terminal", value=f"[Open sshx]({url})", inline=False)
+    embed.add_field(
+        name="🔐 SSH",
+        value=f"```bash\n{ssh_command(vps, settings)}\n```",
+        inline=False,
+    )
+    embed.add_field(
+        name="🖥️ VNC",
+        value=f"`{vnc_address(vps, settings)}` — password `{vps.vnc_pass}`",
+        inline=False,
+    )
     embed.add_field(
         name="Next steps",
-        value="`>manage` for the control panel • `>ssh` for credentials",
+        value="`>manage` for the control panel • **VNC** for a public console link",
         inline=False,
     )
     return _brand(embed)
@@ -240,23 +263,25 @@ def create_prompt_embed(
     cores: int,
     disk: int,
     renew: bool,
+    limits: tuple[int, int, int] | None = None,
 ) -> discord.Embed:
     """The live summary of the `>create` wizard."""
+    ram_text = f"{ram // 1024} GB" if ram % 1024 == 0 else f"{ram} MB"
     embed = discord.Embed(
-        title="🧩 New VPS",
+        title="✦ New virtual machine",
         description=(
             f"Deploying for {member.mention}\n"
             f"{DIVIDER}\n"
-            "Pick a **node**, then **software**, then set the specs."
+            "**1** Pick a node  ·  **2** Set the specs  ·  **3** Deploy\n"
+            "-# Debian 13 · KVM · own kernel, own disk, root access."
         ),
         color=COLOR_BRAND,
     )
     embed.add_field(name="🛰️ Node", value=f"`{node}`", inline=True)
     embed.add_field(name="💿 Software", value=f"**{distro_label(distro)}**", inline=True)
     embed.add_field(
-        name="⚙️ Specs",
-        value=f"{ram // 1024 if ram % 1024 == 0 else ram}{' GB' if ram % 1024 == 0 else ' MB'} RAM\n"
-        f"{cores} vCPU\n{disk} GB disk",
+        name="📐 This plan",
+        value=f"**{ram_text}** RAM\n**{cores}** vCPU\n**{disk}** GB disk",
         inline=True,
     )
     embed.add_field(
@@ -265,7 +290,17 @@ def create_prompt_embed(
         inline=True,
     )
     embed.add_field(name="👤 Owner", value=member.mention, inline=True)
-    embed.add_field(name="⏳ First build", value="a new OS image takes a few minutes once", inline=True)
+    if limits is not None:
+        ram_max, cpu_max, disk_max = limits
+        embed.add_field(
+            name="📊 Limits",
+            value=(
+                f"up to **{ram_max // 1024} GB** RAM · **{cpu_max}** cores · "
+                f"**{disk_max} GB** disk"
+            ),
+            inline=True,
+        )
+    embed.add_field(name="🖥️ Access", value="SSH + VNC console (own port)", inline=True)
     return _brand(embed)
 
 
@@ -275,9 +310,9 @@ def create_prompt_embed(
 class LinkView(discord.ui.View):
     """A single link button (no callback, works forever)."""
 
-    def __init__(self, url: str, label: str = "Open terminal") -> None:
+    def __init__(self, url: str, label: str = "Open console") -> None:
         super().__init__(timeout=None)
-        self.add_item(discord.ui.Button(label=label, emoji="🌐", url=url))
+        self.add_item(discord.ui.Button(label=label, emoji="🖥️", url=url))
 
 
 def _slug(name: str) -> str:
@@ -285,7 +320,7 @@ def _slug(name: str) -> str:
 
 
 class ManageView(discord.ui.View):
-    """The premium control panel: SSHX / SSH / START / STOP / RESTART.
+    """The premium control panel: VNC / SSH / START / STOP / RESTART.
 
     Custom ids are stable and the bot registers one view per stored VPS at
     startup, so the buttons keep working after a restart.
@@ -305,12 +340,12 @@ class ManageView(discord.ui.View):
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             await interaction.response.send_message(
-                "This VPS no longer exists. Run `manage` again.", ephemeral=True
+                "This VM no longer exists. Run `manage` again.", ephemeral=True
             )
             return False
         if not self.bot.can_manage(interaction.user, vps):
             await interaction.response.send_message(
-                "Only the owner of this VPS or a bot admin can use these buttons.", ephemeral=True
+                "Only the owner of this VM or a bot admin can use these buttons.", ephemeral=True
             )
             return False
         return True
@@ -342,21 +377,8 @@ class ManageView(discord.ui.View):
                 return False
         return await self._dm(owner, embed)
 
-    # ------------------------------------------------------------------ SSHX
-    @discord.ui.button(label="SSHX", emoji="🔗", style=discord.ButtonStyle.primary, row=0)
-    async def sshx_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        vps = self.bot.store.get(self.vps_name)
-        if vps is None:
-            await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
-            return
-        try:
-            url = await self.bot.docker.start_sshx(vps.name, vps.node)
-        except VPSRuntimeError as exc:
-            await interaction.followup.send(embed=error_embed("sshx failed", str(exc)), ephemeral=True)
-            return
-        await self.bot.store.update(vps.name, sshx_url=url, tools_ready=True)
-        embed = sshx_embed(vps, url)
+    async def _deliver(self, interaction: discord.Interaction, vps: VPS, embed: discord.Embed) -> None:
+        """DM the embed to the owner (or to the staff member acting for them)."""
         if interaction.user.id == vps.owner_id:
             if await self._dm(interaction.user, embed):
                 await interaction.followup.send("📬 Link sent to your DMs.", ephemeral=True)
@@ -364,7 +386,8 @@ class ManageView(discord.ui.View):
                 await interaction.followup.send(
                     embed=error_embed(
                         "DMs are closed",
-                        "Enable DMs from this server and press SSHX again. The terminal link is never posted in a channel.",
+                        "Enable DMs from this server and press the button again. "
+                        "Links are never posted in a channel.",
                     ),
                     ephemeral=True,
                 )
@@ -376,13 +399,37 @@ class ManageView(discord.ui.View):
                 "The owner has DMs closed, so the link could not be delivered.", ephemeral=True
             )
 
+    # ------------------------------------------------------------------- VNC
+    @discord.ui.button(label="VNC", emoji="🖥️", style=discord.ButtonStyle.primary, row=0)
+    async def vnc_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        vps = self.bot.store.get(self.vps_name)
+        if vps is None:
+            await interaction.followup.send("This VM no longer exists.", ephemeral=True)
+            return
+        await interaction.followup.send(
+            "🛰️ Installing cloudflared and opening a secure tunnel to the console…",
+            ephemeral=True,
+        )
+        try:
+            url = await self.bot.docker.start_vnc_tunnel(vps.name, vps.node)
+        except VPSRuntimeError as exc:
+            await interaction.followup.send(
+                embed=error_embed("VNC tunnel failed", str(exc)), ephemeral=True
+            )
+            return
+        await self.bot.store.update(vps.name, vnc_url=url, vnc_url_at=utcnow().isoformat())
+        vps.vnc_url = url
+        await self._deliver(interaction, vps, vnc_embed(vps, url, self.bot.settings))
+        await self._refresh(interaction)
+
     # ------------------------------------------------------------------- SSH
-    @discord.ui.button(label="SSH", emoji="🖥️", style=discord.ButtonStyle.secondary, row=0)
+    @discord.ui.button(label="SSH", emoji="🔐", style=discord.ButtonStyle.secondary, row=0)
     async def ssh_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
-            await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
+            await interaction.followup.send("This VM no longer exists.", ephemeral=True)
             return
         embed = credentials_embed(vps, self.bot.settings)
         if not await self._dm(interaction.user, embed):
@@ -416,7 +463,7 @@ class ManageView(discord.ui.View):
         await interaction.response.defer(ephemeral=True, thinking=True)
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
-            await interaction.followup.send("This VPS no longer exists.", ephemeral=True)
+            await interaction.followup.send("This VM no longer exists.", ephemeral=True)
             return
         try:
             await getattr(self.bot.docker, action)(vps.name, vps.node)
@@ -425,9 +472,9 @@ class ManageView(discord.ui.View):
             return
         await self._refresh(interaction)
         messages = {
-            "start": "▶️ VPS started. Give it about 30 seconds to finish booting.",
-            "stop": "⏹️ VPS stopped. The disk stays intact.",
-            "restart": "🔄 VPS restarted.",
+            "start": "▶️ VM started. Give it about 30 seconds to finish booting.",
+            "stop": "⏹️ VM stopped. The disk stays intact.",
+            "restart": "🔄 VM restarted.",
         }
         await interaction.followup.send(messages.get(action, "Done."), ephemeral=True)
 
@@ -478,10 +525,6 @@ def delete_summary(vps_list: list[VPS], settings: "Settings") -> str:
     return truncate("\n".join(lines), 1800)
 
 
-def plan_line(vps: VPS) -> str:
-    return f"{_ram(vps)} • {vps.cores} vCPU • {vps.disk} GB"
-
-
 __all__ = [
     "COLOR_BRAND",
     "COLOR_OK",
@@ -502,7 +545,9 @@ __all__ = [
     "plan_line",
     "progress_bar",
     "set_brand_icon",
-    "sshx_embed",
+    "ssh_command",
+    "vnc_address",
+    "vnc_embed",
     "vps_manage_embed",
     "vps_ready_embed",
 ]

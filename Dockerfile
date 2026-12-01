@@ -18,11 +18,9 @@ RUN pip install -r requirements.txt
 COPY bot.py ./
 COPY core ./core
 COPY cogs ./cogs
-# scripts/bootstrap-vps.sh is streamed into each VPS to install sshx.
+# scripts/vnc-tunnel.sh is streamed into a VM to install cloudflared and open
+# its console tunnel; fix.sh / update.sh / token-fix.sh run on the host.
 COPY scripts ./scripts
-# docker/vps-systemd.Dockerfile is the build recipe for the customer images
-# (Ubuntu 22.04 / 24.04, Debian 12 / 13 with systemd + OpenSSH).
-COPY docker ./docker
 
 RUN mkdir -p /app/data && chmod +x /app/scripts/*.sh
 

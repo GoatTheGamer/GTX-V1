@@ -20,7 +20,7 @@ from core.utils import iso, parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 @dataclass
@@ -29,20 +29,23 @@ class VPS:
 
     name: str
     owner_id: int
-    ram: int
+    ram: int  # megabytes, exactly what the guest gets
     cores: int
-    disk: int
+    disk: int  # gigabytes, the size of the VM's own disk
     renew: bool
     root_pass: str
-    ssh_port: int
+    vnc_pass: str
+    ssh_port: int = 0
+    vnc_port: int = 0
+    web_port: int = 0
     distro: str = DEFAULT_DISTRO
     node: str = "main"
     image: str = ""
     volume: str = ""
     created_at: str = ""
     expires_at: str | None = None
-    sshx_url: str | None = None
-    tools_ready: bool = False
+    vnc_url: str | None = None
+    vnc_url_at: str | None = None
     last_state: str = "unknown"
 
     def created_dt(self):
@@ -61,7 +64,9 @@ class VPS:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VPS":
         known = set(cls.__dataclass_fields__)
-        return cls(**{key: value for key, value in data.items() if key in known})
+        payload = {key: value for key, value in data.items() if key in known}
+        payload.setdefault("vnc_pass", "")
+        return cls(**payload)
 
 
 class Store:

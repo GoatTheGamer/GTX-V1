@@ -12,7 +12,7 @@ from discord.ext import commands
 from core.checks import is_staff
 from core.docker_manager import VPSRuntimeError
 from core.distros import distro_label
-from core.ui import ConfirmView, delete_summary, error_embed, info_embed, ok_embed
+from core.ui import ConfirmView, delete_summary, error_embed, info_embed, ok_embed, plan_line
 from core.utils import human_delta, iso, parse_bool, truncate, utcnow
 
 log = logging.getLogger("miracle.admin")
@@ -233,7 +233,7 @@ class Admin(commands.Cog):
             )
             lines.append(
                 f"{icon} `{vps.name}` — <@{vps.owner_id}> • {distro_label(vps.distro)} • "
-                f"{vps.ram} MB / {vps.cores} vCPU / {vps.disk} GB • {renew}"
+                f"{plan_line(vps)} • VNC `{vps.vnc_port}` • {renew}"
             )
         embed = info_embed(f"🖥️ {len(vps_list)} VPS deployed", truncate("\n".join(lines), 3900))
         await ctx.reply(embed=embed, mention_author=False)

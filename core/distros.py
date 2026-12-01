@@ -1,8 +1,16 @@
-"""The operating systems a customer can choose.
+"""The software a customer can deploy.
 
-Each entry is built into a local image (`miracle-vps:<id>`) from the official
-vendor base image plus systemd and OpenSSH, so every VPS boots a real init
-system instead of a bare container.
+There is exactly one: **Debian 13 (KVM)**.  It is a real hardware-virtualised
+machine, not a container pretending to be one — the image boots QEMU with
+`/dev/kvm`, gives it its own disk, and exposes the console through noVNC on
+port 6080.
+
+The image is the public one from the deployment recipe:
+
+    docker run -d --device /dev/kvm -p 6080:6080 -p 2026:2222 -p 8006:8006 \\
+      -v debian13_data:/vm -e RAM=8192 -e CPU=4 -e DISK=64 \\
+      -e ROOT_PASS=... -e VNC_PASS=... \\
+      -e BRAND_NAME="Debian" -e BRAND_VERSION="13" hopingboyz/debian13vm
 """
 
 from __future__ import annotations
@@ -14,38 +22,53 @@ from dataclasses import dataclass
 class Distro:
     id: str
     label: str
-    base: str
+    image: str
+    brand_name: str
+    brand_version: str
+    ssh_port: int = 2222  # the VM's sshd, as published inside the container
+    vnc_port: int = 6080  # noVNC console inside the container
+    web_port: int = 8006  # the image's own web panel
 
 
-DISTROS: tuple[Distro, ...] = (
-    Distro("ubuntu-22.04", "Ubuntu 22.04", "ubuntu:22.04"),
-    Distro("ubuntu-24.04", "Ubuntu 24.04", "ubuntu:24.04"),
-    Distro("debian-12", "Debian 12", "debian:12"),
-    Distro("debian-13", "Debian 13", "debian:13"),
+DEBIAN13 = Distro(
+    id="debian-13",
+    label="Debian 13 (KVM)",
+    image="hopingboyz/debian13vm",
+    brand_name="Debian",
+    brand_version="13",
 )
 
+DISTROS: tuple[Distro, ...] = (DEBIAN13,)
+
 BY_ID: dict[str, Distro] = {distro.id: distro for distro in DISTROS}
-DEFAULT_DISTRO = "debian-13"
+DEFAULT_DISTRO = DEBIAN13.id
 
 
 def get_distro(distro_id: str) -> Distro:
-    return BY_ID.get(distro_id, BY_ID[DEFAULT_DISTRO])
+    return BY_ID.get(distro_id, DEBIAN13)
 
 
 def distro_label(distro_id: str) -> str:
     return get_distro(distro_id).label
 
 
-def image_tag(distro_id: str) -> str:
-    return f"miracle-vps:{get_distro(distro_id).id}"
+def image_ref(distro_id: str) -> str:
+    """The Docker image a VPS of this software runs."""
+    return get_distro(distro_id).image
+
+
+# Kept for older callers/bookmarks: the image is no longer built locally.
+image_tag = image_ref
 
 
 __all__ = [
     "BY_ID",
+    "DEBIAN13",
     "DEFAULT_DISTRO",
     "DISTROS",
     "Distro",
     "distro_label",
     "get_distro",
+    "image_ref",
     "image_tag",
 ]

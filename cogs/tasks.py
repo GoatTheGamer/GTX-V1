@@ -1,4 +1,4 @@
-"""Background work: renewals, expiry handling and tool maintenance."""
+"""Background work: renewals and expiry handling."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ import discord
 from discord.ext import commands, tasks
 
 from core.docker_manager import VPSRuntimeError
-from core.provisioning import provision_vps
 from core.store import VPS
 from core.ui import error_embed, info_embed
 from core.utils import iso, utcnow
@@ -18,17 +17,15 @@ log = logging.getLogger("miracle.tasks")
 
 
 class Renewals(commands.Cog):
-    """Keeps expiry dates honest and makes sure every VPS has its tools."""
+    """Keeps expiry dates honest and stops machines that ran out."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._notified: set[tuple[str, str]] = set()
         self.renew_loop.start()
-        self.maintain_loop.start()
 
     def cog_unload(self) -> None:
         self.renew_loop.cancel()
-        self.maintain_loop.cancel()
 
     # ------------------------------------------------------------- renewals
     @tasks.loop(minutes=30)
@@ -72,11 +69,11 @@ class Renewals(commands.Cog):
                 try:
                     await self.bot.docker.stop(vps.name, vps.node)
                 except VPSRuntimeError:
-                    log.warning("Could not stop expired VPS %s", vps.name, exc_info=True)
+                    log.warning("Could not stop expired VM %s", vps.name, exc_info=True)
                 await self._notify(
                     vps,
                     error_embed(
-                        "Your VPS expired",
+                        "Your VM expired",
                         f"`{vps.name}` reached its expiry date and was stopped. "
                         "The disk is kept. Ask staff to run the renew command to bring it back.",
                     ),
@@ -89,43 +86,11 @@ class Renewals(commands.Cog):
                 await self._notify(
                     vps,
                     info_embed(
-                        "Your VPS expires soon",
+                        "Your VM expires soon",
                         f"`{vps.name}` expires <t:{int(expires.timestamp())}:R>. "
                         "Ask staff to enable auto-renew if you want to keep it.",
                     ),
                 )
-
-    # ----------------------------------------------------------- maintenance
-    @tasks.loop(minutes=15)
-    async def maintain_loop(self) -> None:
-        """Install sshx on any running VPS that is still missing it.
-
-        This is what makes "sshx is not created after deployment" self-healing:
-        the first attempt happens in the background right after `>create`, and
-        anything that failed is retried here.
-        """
-        for vps in self.bot.store.all():
-            if vps.sshx_url and vps.tools_ready:
-                continue
-            created = vps.created_dt()
-            if created is not None and (utcnow() - created) < timedelta(minutes=2):
-                continue
-            status = await self.bot.docker.status(vps.name, vps.node)
-            if status != "running":
-                continue
-            log.info("Maintenance: provisioning tools for %s", vps.name)
-            try:
-                await provision_vps(self.bot, vps, start_sshx=True, notify=True)
-            except Exception:
-                log.exception("Maintenance failed for %s", vps.name)
-
-    @maintain_loop.before_loop
-    async def _wait_maintain(self) -> None:
-        await self.bot.wait_until_ready()
-
-    @maintain_loop.error
-    async def _maintain_error(self, error: Exception) -> None:
-        log.error("Maintenance loop crashed: %s", error, exc_info=error)
 
     async def _notify(self, vps: VPS, embed: discord.Embed) -> None:
         try:

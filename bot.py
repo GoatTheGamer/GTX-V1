@@ -1,8 +1,9 @@
-"""Miracle VM1 — a Discord front end for Docker-based VPS instances.
+"""Miracle VM1 — a Discord front end for KVM virtual machines.
 
-Designed to run inside a plain container (no systemd): all VM lifecycle work
-goes through the Docker socket, state lives in a JSON file and the process is
-kept alive by Docker's restart policy.
+Every VM is Debian 13 on real hardware virtualisation (`/dev/kvm`), started by
+the bot through the Docker socket.  The bot itself runs inside a plain
+container (no systemd): state lives in a JSON file and the process is kept
+alive by Docker's restart policy.
 """
 
 from __future__ import annotations

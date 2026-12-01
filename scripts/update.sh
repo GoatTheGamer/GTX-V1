@@ -11,7 +11,7 @@
 #
 #    ./scripts/update.sh                     # rebuild + restart, keep data
 #    ./scripts/update.sh --from GTX-V1.zip   # install a newer package first
-#    ./scripts/update.sh --images            # also pre-build the 4 VPS images
+#    ./scripts/update.sh --images            # also pull the Debian 13 VM image
 #    ./scripts/update.sh --check             # show what it would do, no changes
 #    ./scripts/update.sh --no-deploy         # copy files only, do not rebuild
 #    ./scripts/update.sh --no-backup
@@ -25,7 +25,7 @@ SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 ROOT=$(CDPATH= cd -- "$SCRIPT_DIR/.." && pwd)
 COMPOSE_FILE="$ROOT/docker-compose.yml"
 BOT_NAME="miracle-vm1"
-DOCKERFILE="$ROOT/docker/vps-systemd.Dockerfile"
+VM_IMAGE="hopingboyz/debian13vm"
 
 FROM=""
 IMAGES=0
@@ -93,7 +93,7 @@ backup_now() {
     step "Backing up .env, data/ and the current code"
 
     list=""
-    for item in .env data bot.py core cogs scripts docker requirements.txt \
+    for item in .env data bot.py core cogs scripts requirements.txt \
         Dockerfile docker-compose.yml README.md .env.example VERSION; do
         if [ -e "$ROOT/$item" ]; then
             list="$list $item"
@@ -156,7 +156,7 @@ staging_dir() {
 copy_package() {
     pkg=$1
     step "Installing files from $pkg"
-    for item in bot.py core cogs scripts docker requirements.txt Dockerfile README.md .env.example VERSION; do
+    for item in bot.py core cogs scripts requirements.txt Dockerfile README.md .env.example VERSION; do
         [ -e "$pkg/$item" ] || continue
         rm -rf "$ROOT/$item"
         cp -a "$pkg/$item" "$ROOT/$item"
@@ -183,25 +183,14 @@ copy_package() {
     chmod +x "$ROOT/scripts/"*.sh 2>/dev/null || true
 }
 
-# ------------------------------------------------------------------ VPS images
-build_image() {
-    base=$1
-    tag=$2
-    say "  building miracle-vps:$tag from $base"
-    if ! docker build -q -f "$DOCKERFILE" --build-arg "BASE_IMAGE=$base" -t "miracle-vps:$tag" "$ROOT/docker" >/dev/null; then
-        warn "could not build miracle-vps:$tag"
-        return 1
-    fi
-}
-
+# ------------------------------------------------------------------- VM image
 build_images() {
-    [ -f "$DOCKERFILE" ] || { warn "docker/vps-systemd.Dockerfile is missing, skipping images"; return 0; }
-    step "Pre-building the four VPS images (slow the first time)"
-    build_image ubuntu:22.04 ubuntu-22.04 || true
-    build_image ubuntu:24.04 ubuntu-24.04 || true
-    build_image debian:12 debian-12 || true
-    build_image debian:13 debian-13 || true
-    say "  done (the bot also builds these on demand at the first deploy)"
+    step "Pulling the Debian 13 VM image"
+    if docker pull "$VM_IMAGE" >/dev/null 2>&1; then
+        say "  $VM_IMAGE is ready"
+    else
+        warn "could not pull $VM_IMAGE - the bot will try again at the first deploy"
+    fi
 }
 
 # --------------------------------------------------------------------- deploy
@@ -254,7 +243,7 @@ if [ "$CHECK" -eq 1 ]; then
     if [ -f "$COMPOSE_FILE" ]; then say "compose: $COMPOSE_FILE"; else say "compose: MISSING"; fi
     if [ -f "$ROOT/.env" ]; then say ".env   : present"; else say ".env   : MISSING"; fi
     if [ -d "$ROOT/data" ]; then say "data   : present"; else say "data   : will be created"; fi
-    [ -f "$DOCKERFILE" ] && say "images : $DOCKERFILE" || say "images : MISSING"
+    say "image  : $VM_IMAGE"
     [ -n "$FROM" ] && say "package: $FROM" || say "package: none (in-place rebuild)"
     [ "$DEPLOY" -eq 1 ] && say "deploy : yes" || say "deploy : no"
     [ "$BACKUP" -eq 1 ] && say "backup : yes" || say "backup : no"
