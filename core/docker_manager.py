@@ -3,8 +3,8 @@
 Every machine is one container built from a *QEMU-in-Docker* image:
 
     docker run -d --name MIRACLE123456 --restart unless-stopped \
-        --device /dev/kvm -p 22001:2222 -v MIRACLE123456_data:/vm \
-        -e RAM=131072 -e CPU=4 -e DISK=150 -e ROOT_PASS=... \
+        --device /dev/kvm -p 22001:2222 -p 22002:22 -v MIRACLE123456_data:/vm \
+        -e RAM=6144 -e CPU=4 -e DISK=150 -e ROOT_PASS=... \
         -e BRAND_NAME=Debian -e BRAND_VERSION=13 hopingboyz/debian13vm
 
 The container boots a real virtual machine, which is why `free -h`, `df -h`
@@ -12,8 +12,11 @@ and `neofetch` inside it show **that machine's** RAM, disk and CPU instead of
 the host's.
 
 Only SSH is published.  The image also speaks VNC, but that port is never
-mapped, so there is no VNC surface at all: access is SSH, or an sshx browser
-terminal the bot installs *inside the guest*.
+mapped, so there is no VNC surface at all: access is an sshx browser terminal
+that the bot starts *inside the guest* (as many as you want, at the same time).
+
+Several hosts can be driven at once: a "node" is just a Docker endpoint, so a
+second server is `NODE_EDGE_DOCKER_HOST=ssh://root@10.0.0.5`.
 """
 
 from __future__ import annotations
@@ -21,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import secrets
 import shutil
@@ -28,7 +32,7 @@ import socket
 import string
 import subprocess
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from core.distros import get_distro
 from core.store import VPS
@@ -38,8 +42,10 @@ if TYPE_CHECKING:  # pragma: no cover
 
 log = logging.getLogger("miracle.docker")
 
-# The port sshd listens on inside the container image.
-GUEST_SSH_PORT = 2222
+# Where sshd listens inside the published images.  2222 is the documented one;
+# some tags of the same family listen on 22, so both are mapped and the bot
+# keeps whichever actually answers.
+GUEST_SSH_PORTS = (2222, 22)
 
 # docker container status -> what the bot shows.
 STATUS_MAP = {
@@ -57,7 +63,7 @@ SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
 MARK_RE = re.compile(r"^MIRACLE_([A-Z0-9_]+)=(.*)$", re.MULTILINE)
 
 # Installs sshx inside the guest.  Idempotent: safe to run on every boot.
-SSHX_INSTALL = """
+SSHX_INSTALL = r"""
 export DEBIAN_FRONTEND=noninteractive
 if command -v sshx >/dev/null 2>&1; then
   echo MIRACLE_SSHX=already-installed
@@ -67,10 +73,11 @@ if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
   (apt-get update -qq && apt-get install -y -qq curl ca-certificates) >/dev/null 2>&1 || true
 fi
 if command -v curl >/dev/null 2>&1; then
-  curl -sSfL https://sshx.io/get | sh -s -- -q >/dev/null 2>&1 || curl -sSfL https://sshx.io/get | sh >/dev/null 2>&1 || true
+  curl -sSfL https://sshx.io/get | sh >/dev/null 2>&1 || true
 elif command -v wget >/dev/null 2>&1; then
   wget -qO- https://sshx.io/get | sh >/dev/null 2>&1 || true
 fi
+command -v sshx >/dev/null 2>&1 || [ -x /root/.local/bin/sshx ] && PATH="$PATH:/root/.local/bin"
 if command -v sshx >/dev/null 2>&1; then
   echo MIRACLE_SSHX=installed
 else
@@ -78,19 +85,103 @@ else
 fi
 """
 
-# Starts a session and prints the link sshx published.
-SSHX_START = """
+# Starts ONE session and prints its link plus its pid.  It never touches
+# sessions that are already open, so a machine can hold many at once.
+SSHX_START = r"""
 export DEBIAN_FRONTEND=noninteractive
+export PATH="$PATH:/root/.local/bin:/usr/local/bin"
+SID=__SID__
+LOG=/tmp/miracle-sshx-$SID.log
 if ! command -v sshx >/dev/null 2>&1; then
   echo MIRACLE_SSHX_ERROR=not-installed
   exit 0
 fi
-pkill -x sshx >/dev/null 2>&1 || true
-rm -f /tmp/miracle-sshx.log
-nohup sshx > /tmp/miracle-sshx.log 2>&1 &
-sleep 10
-cat /tmp/miracle-sshx.log 2>/dev/null
+rm -f "$LOG"
+setsid nohup sshx > "$LOG" 2>&1 < /dev/null &
+PID=$!
+echo MIRACLE_PID=$PID
+i=0
+while [ "$i" -lt 25 ]; do
+  sleep 1
+  if grep -q 'https://sshx.io/s/' "$LOG" 2>/dev/null; then
+    break
+  fi
+  i=$((i + 1))
+done
+cat "$LOG" 2>/dev/null
 echo
+echo MIRACLE_SESSION=$SID
+"""
+
+# Live numbers from *inside* the VM.
+GUEST_STATS = r"""
+CORES=$(getconf _NPROCESSORS_ONLN 2>/dev/null || nproc 2>/dev/null || echo 1)
+read T1 I1 <<EOF
+$(awk '/^cpu /{t=0; for(i=2;i<=NF;i++) t+=$i; print t, $5+$6}' /proc/stat)
+EOF
+sleep 1
+read T2 I2 <<EOF
+$(awk '/^cpu /{t=0; for(i=2;i<=NF;i++) t+=$i; print t, $5+$6}' /proc/stat)
+EOF
+CPU=$(awk -v t1="$T1" -v i1="$I1" -v t2="$T2" -v i2="$I2" 'BEGIN{dt=t2-t1; di=i2-i1; if(dt<=0){printf "0.0"}else{printf "%.1f", (1-(di/dt))*100}}')
+MEMT=$(awk '/^MemTotal:/{print $2}' /proc/meminfo)
+MEMA=$(awk '/^MemAvailable:/{print $2}' /proc/meminfo)
+SWAPT=$(awk '/^SwapTotal:/{print $2}' /proc/meminfo)
+SWAPF=$(awk '/^SwapFree:/{print $2}' /proc/meminfo)
+DISK=$(df -Pk / | awk 'END{print $2" "$3" "$4}')
+UPTIME=$(cut -d. -f1 /proc/uptime)
+LOAD=$(cut -d' ' -f1-3 /proc/loadavg)
+KERNEL=$(uname -r)
+OSNAME=$(sed -n 's/^PRETTY_NAME="\(.*\)"/\1/p' /etc/os-release 2>/dev/null | head -n 1)
+PROCS=$(ps -e --no-headers 2>/dev/null | wc -l)
+echo "MIRACLE_CPU=$CPU"
+echo "MIRACLE_MEM_TOTAL_KB=$MEMT"
+echo "MIRACLE_MEM_AVAIL_KB=$MEMA"
+echo "MIRACLE_SWAP_TOTAL_KB=$SWAPT"
+echo "MIRACLE_SWAP_FREE_KB=$SWAPF"
+echo "MIRACLE_DISK_TOTAL_KB=$(echo $DISK | cut -d' ' -f1)"
+echo "MIRACLE_DISK_USED_KB=$(echo $DISK | cut -d' ' -f2)"
+echo "MIRACLE_DISK_FREE_KB=$(echo $DISK | cut -d' ' -f3)"
+echo "MIRACLE_UPTIME=$UPTIME"
+echo "MIRACLE_LOAD=$LOAD"
+echo "MIRACLE_CORES=$CORES"
+echo "MIRACLE_KERNEL=$KERNEL"
+echo "MIRACLE_OS=$OSNAME"
+echo "MIRACLE_PROCS=$PROCS"
+"""
+
+# Refuses to let a machine become a nested hypervisor.  QEMU left in the guest
+# is the one thing that makes a VPS slower than the host it sits on.
+QEMU_PROBE = r"""
+FOUND=""
+for p in qemu-system-x86 qemu-system-common qemu-system-x86-64 qemu-utils qemu-system-gui qemu-system-arm; do
+  if command -v dpkg-query >/dev/null 2>&1; then
+    if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed"; then
+      FOUND="$p"
+    fi
+  fi
+  if command -v rpm >/dev/null 2>&1; then
+    if rpm -q "$p" >/dev/null 2>&1; then
+      FOUND="$p"
+    fi
+  fi
+  if command -v apk >/dev/null 2>&1; then
+    if apk info -e "$p" >/dev/null 2>&1; then
+      FOUND="$p"
+    fi
+  fi
+done
+for b in qemu-system-x86_64 qemu-system-aarch64 qemu-system-i386 qemu-system-common; do
+  if command -v "$b" >/dev/null 2>&1; then
+    FOUND="$b"
+  fi
+done
+if [ -z "$FOUND" ] && command -v pgrep >/dev/null 2>&1; then
+  if pgrep -f "qemu-system" >/dev/null 2>&1; then
+    FOUND="running qemu-system process"
+  fi
+fi
+echo "MIRACLE_QEMU=$FOUND"
 """
 
 
@@ -118,7 +209,7 @@ class VMState:
 
 
 def random_password(length: int = 24) -> str:
-    """A password nobody has to invent — always random, never the username."""
+    """A password nobody has to invent - always random, never the username."""
     alphabet = string.ascii_letters + string.digits
     return "".join(secrets.choice(alphabet) for _ in range(length))
 
@@ -128,6 +219,11 @@ def random_vm_name(prefix: str) -> str:
     return f"{prefix}{secrets.randbelow(900000) + 100000}"
 
 
+def random_session_id() -> str:
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(8))
+
+
 class DockerManager:
     """Owns every container, their ports, and the guest-side helpers."""
 
@@ -135,14 +231,23 @@ class DockerManager:
         self.settings = settings
 
     # ------------------------------------------------------------------ shell
-    def _docker(self, args: list[str], *, timeout: float = 120.0) -> subprocess.CompletedProcess:
+    def _node_args(self, node: str | None) -> list[str]:
+        target = self.settings.node(node)
+        if not target.docker_host:
+            return []
+        return ["-H", target.docker_host]
+
+    def _docker(
+        self, args: list[str], *, node: str | None = None, timeout: float = 120.0
+    ) -> subprocess.CompletedProcess:
         binary = shutil.which(self.settings.docker_bin) or self.settings.docker_bin
         try:
             return subprocess.run(
-                [binary, *args],
+                [binary, *self._node_args(node), *args],
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                env=os.environ.copy(),
             )
         except FileNotFoundError as exc:
             raise VPSRuntimeError(
@@ -153,24 +258,59 @@ class DockerManager:
                 f"`docker {' '.join(args[:2])}` timed out after {int(timeout)}s."
             ) from exc
 
-    def _call(self, args: list[str], *, timeout: float = 120.0) -> str:
-        proc = self._docker(args, timeout=timeout)
+    def _call(
+        self, args: list[str], *, node: str | None = None, timeout: float = 120.0
+    ) -> str:
+        proc = self._docker(args, node=node, timeout=timeout)
         if proc.returncode != 0:
             message = (proc.stderr or proc.stdout or "").strip()
             raise VPSRuntimeError(
-                f"`docker {args[0]}` failed: {message.splitlines()[-1] if message else 'no output'}"
+                f"`docker {args[0]}` failed: "
+                f"{message.splitlines()[-1] if message else 'no output'}"
             )
         return proc.stdout.strip()
 
     # ------------------------------------------------------------------ info
-    async def version(self) -> str:
-        return await asyncio.to_thread(self._version_sync)
+    async def version(self, node: str | None = None) -> str:
+        return await asyncio.to_thread(self._version_sync, node)
 
-    def _version_sync(self) -> str:
-        proc = self._docker(["version", "--format", "{{.Server.Version}}"], timeout=20)
+    def _version_sync(self, node: str | None = None) -> str:
+        proc = self._docker(["version", "--format", "{{.Server.Version}}"], node=node, timeout=20)
         if proc.returncode != 0:
             return "unavailable"
         return proc.stdout.strip() or "unknown"
+
+    async def node_report(self) -> list[dict[str, object]]:
+        """One row per configured node: reachable or not, and how many VMs."""
+
+        def _run() -> list[dict[str, object]]:
+            rows: list[dict[str, object]] = []
+            for node in self.settings.nodes:
+                version = self._version_sync(node.name)
+                proc = self._docker(
+                    ["ps", "-q", "--filter", "label=miracle.managed=1"],
+                    node=node.name,
+                    timeout=20,
+                )
+                live = (
+                    len([line for line in proc.stdout.splitlines() if line.strip()])
+                    if proc.returncode == 0
+                    else 0
+                )
+                rows.append(
+                    {
+                        "name": node.name,
+                        "label": node.label,
+                        "remote": node.remote,
+                        "endpoint": node.docker_host or "local socket",
+                        "version": version,
+                        "online": version != "unavailable",
+                        "containers": live,
+                    }
+                )
+            return rows
+
+        return await asyncio.to_thread(_run)
 
     async def diagnose(self) -> list[str]:
         return await asyncio.to_thread(self._diagnose_sync)
@@ -184,11 +324,11 @@ class DockerManager:
         version = self._version_sync()
         if version == "unavailable":
             problems.append(
-                "The Docker daemon is not reachable — start it with `sudo systemctl start docker`."
+                "The Docker daemon is not reachable - start it with `sudo systemctl start docker`."
             )
             return problems
 
-        if not shutil.which("kvm-ok") and not self._kvm_present():
+        if not self._kvm_present():
             problems.append(
                 "/dev/kvm is missing. Enable hardware virtualisation (nested KVM) or the "
                 "machines will be extremely slow / refuse to start."
@@ -197,8 +337,6 @@ class DockerManager:
 
     @staticmethod
     def _kvm_present() -> bool:
-        import os
-
         return os.path.exists("/dev/kvm")
 
     async def info(self) -> dict[str, object]:
@@ -207,12 +345,16 @@ class DockerManager:
     def _info_sync(self) -> dict[str, object]:
         version = self._version_sync()
         proc = self._docker(["ps", "-q", "--filter", "label=miracle.managed=1"], timeout=20)
-        running = len([line for line in proc.stdout.splitlines() if line.strip()]) if proc.returncode == 0 else 0
+        running = (
+            len([line for line in proc.stdout.splitlines() if line.strip()])
+            if proc.returncode == 0
+            else 0
+        )
         return {
             "version": version,
             "kvm": self._kvm_present(),
             "running": running,
-            "images": len(self.settings.images),
+            "nodes": len(self.settings.nodes),
         }
 
     # ----------------------------------------------------------------- images
@@ -221,36 +363,72 @@ class DockerManager:
 
     def _image_status_sync(self) -> dict[str, bool]:
         status: dict[str, bool] = {}
-        for key, image in self.settings.images.items():
-            proc = self._docker(["image", "inspect", image], timeout=30)
-            status[key] = proc.returncode == 0
+        for key in self.settings.images:
+            status[key] = any(self._image_present_sync(image) for image in self.settings.candidate_images(key))
         return status
 
-    async def ensure_image(self, distro: str) -> str:
-        image = self.settings.image_for(distro)
-        return await asyncio.to_thread(self._ensure_image_sync, image)
+    def _image_present_sync(self, image: str) -> bool:
+        return self._docker(["image", "inspect", image], timeout=30).returncode == 0
 
-    def _ensure_image_sync(self, image: str) -> str:
-        if self._docker(["image", "inspect", image], timeout=30).returncode == 0:
-            return image
-        log.info("Pulling %s", image)
-        proc = self._docker(["pull", image], timeout=1800)
+    def _pull_sync(self, image: str, node: str | None = None) -> None:
+        if self._image_present_sync(image):
+            return
+        log.info("Pulling %s on %s", image, node or "local")
+        proc = self._docker(["pull", image], node=node, timeout=2400)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             raise VPSRuntimeError(
-                f"Could not pull `{image}`: {detail[-1] if detail else 'unknown error'}\n"
-                "Set a different image in `.env` (for example `IMAGE_UBUNTU2404=...`)."
+                f"Could not pull `{image}`: {detail[-1] if detail else 'unknown error'}"
             )
-        return image
+
+    async def ensure_image(self, distro: str, image: str | None = None) -> str:
+        """First candidate image that is available (or can be pulled)."""
+        target = image or self.settings.image_for(distro)
+        return await asyncio.to_thread(self._pull_sync, target)
 
     # ---------------------------------------------------------------- create
-    async def create(self, vps: VPS) -> str:
-        return await asyncio.to_thread(self._create_sync, vps)
+    async def create(self, vps: VPS, image: str | None = None) -> str:
+        return await asyncio.to_thread(self._create_sync, vps, image)
 
-    def _create_sync(self, vps: VPS) -> str:
+    def _create_sync(self, vps: VPS, image: str | None = None) -> str:
         distro = get_distro(vps.distro)
-        image = self._ensure_image_sync(self.settings.image_for(vps.distro))
-        self._docker(["rm", "-f", vps.container], timeout=60)  # clean leftovers
+        chosen = image or vps.image or self.settings.image_for(vps.distro)
+        self._pull_sync(chosen, vps.node)
+        self._docker(["rm", "-f", vps.container], node=vps.node, timeout=90)  # clean leftovers
+
+        ports = [vps.ssh_port]
+        if vps.alt_port:
+            ports.append(vps.alt_port)
+        mappings: list[str] = []
+        for host_port, guest_port in zip(ports, GUEST_SSH_PORTS):
+            mappings += ["-p", f"{host_port}:{guest_port}"]
+
+        env = {
+            # The documented contract.
+            "RAM": str(vps.ram),
+            "CPU": str(vps.cores),
+            "DISK": str(vps.disk),
+            "ROOT_PASS": vps.root_pass,
+            "VNC_PASS": vps.root_pass,
+            "BRAND_NAME": distro.brand_name,
+            "BRAND_VERSION": distro.brand_version,
+            # Aliases other tags of the same family read.
+            "MEMORY": str(vps.ram),
+            "RAM_MB": str(vps.ram),
+            "CORES": str(vps.cores),
+            "VCPU": str(vps.cores),
+            "DISK_SIZE": str(vps.disk),
+            "STORAGE": str(vps.disk),
+            "ROOT_PASSWORD": vps.root_pass,
+            "SSH_PASS": vps.root_pass,
+            "VNC_PASSWORD": vps.root_pass,
+            "OS_NAME": distro.brand_name,
+            "OS_VERSION": distro.brand_version,
+            "HOSTNAME": vps.hostname or vps.name.lower(),
+        }
+        env_args: list[str] = []
+        for key, value in env.items():
+            env_args += ["-e", f"{key}={value}"]
 
         args = [
             "run",
@@ -265,31 +443,18 @@ class DockerManager:
             f"miracle.vps={vps.name}",
             "--label",
             f"miracle.owner={vps.owner_id}",
-            "--device",
-            "/dev/kvm",
-            "-p",
-            f"{vps.ssh_port}:{GUEST_SSH_PORT}",
+            "--label",
+            f"miracle.node={vps.node}",
+            *mappings,
             "-v",
             f"{vps.volume}:/vm",
-            "-e",
-            f"RAM={vps.ram}",
-            "-e",
-            f"CPU={vps.cores}",
-            "-e",
-            f"DISK={vps.disk}",
-            "-e",
-            f"ROOT_PASS={vps.root_pass}",
-            # The image insists on a VNC password; the VNC port is never
-            # published, so this value is never usable from outside.
-            "-e",
-            f"VNC_PASS={vps.root_pass}",
-            "-e",
-            f"BRAND_NAME={distro.brand_name}",
-            "-e",
-            f"BRAND_VERSION={distro.brand_version}",
-            image,
+            *env_args,
         ]
-        proc = self._docker(args, timeout=600)
+        if self._kvm_present():
+            args += ["--device", "/dev/kvm"]
+        args.append(chosen)
+
+        proc = self._docker(args, node=vps.node, timeout=600)
         if proc.returncode != 0:
             detail = (proc.stderr or proc.stdout or "").strip().splitlines()
             raise VPSRuntimeError(
@@ -297,15 +462,31 @@ class DockerManager:
                 + (detail[-1] if detail else "unknown error")
                 + "\nCheck `docker logs` and that /dev/kvm exists."
             )
-        return proc.stdout.strip()
+        return chosen
 
     # -------------------------------------------------------------- lifecycle
     async def start(self, vps: VPS) -> None:
-        await asyncio.to_thread(self._call, ["start", vps.container])
+        await asyncio.to_thread(self._call, ["start", vps.container], node=vps.node)
 
     async def suspend(self, vps: VPS) -> None:
-        """Freeze the machine: memory and disk stay exactly as they are."""
-        await asyncio.to_thread(self._call, ["pause", vps.container])
+        """Freeze the machine with `docker pause`.
+
+        Memory stays allocated and the guest keeps its exact state.  Nothing is
+        stopped, so nothing is lost - and a frozen machine cannot be reached
+        from outside, which is the point.
+        """
+        await asyncio.to_thread(self._suspend_sync, vps)
+
+    def _suspend_sync(self, vps: VPS) -> None:
+        state = self._probe_sync(vps)
+        if state.status == "paused":
+            return
+        if state.status != "running":
+            raise VPSRuntimeError(
+                f"The machine is `{state.status}`, not running - there is nothing to freeze. "
+                "Press RESUME to start it."
+            )
+        self._call(["pause", vps.container], node=vps.node)
 
     async def resume(self, vps: VPS) -> None:
         await asyncio.to_thread(self._resume_sync, vps)
@@ -313,35 +494,41 @@ class DockerManager:
     def _resume_sync(self, vps: VPS) -> None:
         state = self._probe_sync(vps)
         if state.status == "paused":
-            self._call(["unpause", vps.container])
+            self._call(["unpause", vps.container], node=vps.node)
         elif state.status in {"running", "restarting"}:
             return
         else:
-            self._call(["start", vps.container])
+            self._call(["start", vps.container], node=vps.node)
 
     async def restart(self, vps: VPS) -> None:
         await asyncio.to_thread(self._restart_sync, vps)
 
     def _restart_sync(self, vps: VPS) -> None:
         if self._probe_sync(vps).status == "paused":
-            self._call(["unpause", vps.container])
-        self._call(["restart", "-t", "20", vps.container], timeout=120)
+            self._call(["unpause", vps.container], node=vps.node)
+        self._call(["restart", "-t", "20", vps.container], node=vps.node, timeout=180)
 
     async def stop(self, vps: VPS) -> None:
         await asyncio.to_thread(self._stop_sync, vps)
 
     def _stop_sync(self, vps: VPS) -> None:
         if self._probe_sync(vps).status == "paused":
-            self._call(["unpause", vps.container])
-        self._call(["stop", "-t", "20", vps.container], timeout=120)
+            self._call(["unpause", vps.container], node=vps.node)
+        self._call(["stop", "-t", "20", vps.container], node=vps.node, timeout=180)
+
+    async def remove_container(self, vps: VPS) -> None:
+        """Drop the container but keep its disk, so another image can be tried."""
+        await asyncio.to_thread(
+            self._docker, ["rm", "-f", vps.container], node=vps.node, timeout=120
+        )
 
     async def delete(self, vps: VPS) -> None:
         await asyncio.to_thread(self._delete_sync, vps)
 
     def _delete_sync(self, vps: VPS) -> None:
-        self._docker(["rm", "-f", vps.container], timeout=120)
+        self._docker(["rm", "-f", vps.container], node=vps.node, timeout=120)
         if vps.volume:
-            self._docker(["volume", "rm", "-f", vps.volume], timeout=120)
+            self._docker(["volume", "rm", "-f", vps.volume], node=vps.node, timeout=120)
 
     # ------------------------------------------------------------------ read
     async def probe(self, vps: VPS) -> VMState:
@@ -349,7 +536,9 @@ class DockerManager:
 
     def _probe_sync(self, vps: VPS) -> VMState:
         container = vps.container or vps.name
-        proc = self._docker(["inspect", "--format", "{{json .State}}", container], timeout=30)
+        proc = self._docker(
+            ["inspect", "--format", "{{json .State}}", container], node=vps.node, timeout=30
+        )
         if proc.returncode != 0:
             return VMState(status="missing", runstate=STATUS_MAP["missing"])
         try:
@@ -367,24 +556,12 @@ class DockerManager:
 
     async def logs(self, vps: VPS, tail: int = 30) -> str:
         def _run() -> str:
-            proc = self._docker(["logs", "--tail", str(tail), vps.container], timeout=60)
-            text = (proc.stdout or "") + (proc.stderr or "")
-            return text.strip()
+            proc = self._docker(
+                ["logs", "--tail", str(tail), vps.container], node=vps.node, timeout=60
+            )
+            return ((proc.stdout or "") + (proc.stderr or "")).strip()
 
         return await asyncio.to_thread(_run)
-
-    async def ssh_ready(self, vps: VPS, *, timeout: float = 3.0) -> bool:
-        return await asyncio.to_thread(self._ssh_ready_sync, vps.ssh_port, timeout)
-
-    @staticmethod
-    def _ssh_ready_sync(port: int, timeout: float) -> bool:
-        if not port:
-            return False
-        try:
-            with socket.create_connection(("127.0.0.1", port), timeout=timeout):
-                return True
-        except OSError:
-            return False
 
     # ------------------------------------------------------------------ ports
     @staticmethod
@@ -410,42 +587,94 @@ class DockerManager:
             "No free SSH port left. Raise SSH_PORT_BASE or clean up old machines."
         )
 
+    def pick_pair(self, used: set[int] | None = None) -> tuple[int, int]:
+        """Two free host ports: the guest may listen on 2222 or on 22."""
+        used = set(used or set())
+        first = self.pick_port(used)
+        used.add(first)
+        try:
+            second = self.pick_port(used)
+        except VPSRuntimeError:
+            second = 0
+        return first, second
+
+    def _resolve_ports(self, vps: VPS) -> list[int]:
+        """Host ports to try: the discovered one first, then the room-mate."""
+        ports = [vps.ssh_port]
+        if vps.alt_port and vps.alt_port != vps.ssh_port:
+            ports.append(vps.alt_port)
+        return [port for port in ports if port]
+
+    def connect_host(self, vps: VPS) -> str:
+        return self.settings.node(vps.node).host_for_guests
+
+    async def ssh_ready(self, vps: VPS, *, timeout: float = 3.0) -> bool:
+        return await asyncio.to_thread(self._ssh_ready_sync, vps, timeout)
+
+    def _ssh_ready_sync(self, vps: VPS, timeout: float = 3.0) -> bool:
+        host = self.connect_host(vps)
+        for port in self._resolve_ports(vps):
+            try:
+                with socket.create_connection((host, port), timeout=timeout):
+                    if port != vps.ssh_port:
+                        # Remember the port that actually answers.
+                        log.info("%s answers SSH on %s instead of %s", vps.name, port, vps.ssh_port)
+                        vps.ssh_port = port
+                    return True
+            except OSError:
+                continue
+        return False
+
+    async def discover_port(self, vps: VPS) -> int:
+        """Which published port is alive right now (0 when none is)."""
+        return await asyncio.to_thread(self._discover_port_sync, vps)
+
+    def _discover_port_sync(self, vps: VPS) -> int:
+        return vps.ssh_port if self._ssh_ready_sync(vps) else 0
+
     # ------------------------------------------------------------- guest SSH
-    def _guest_client(self, vps: VPS, *, timeout: float = 20.0):
+    def _guest_client(self, vps: VPS, *, timeout: float = 25.0):
         try:
             import paramiko
         except ImportError as exc:  # pragma: no cover - dependency guard
             raise VPSRuntimeError(
-                "The `paramiko` package is missing. Run `./scripts/install.sh` to fix that."
+                "The `paramiko` package is missing. Run `./scripts/update.sh` to fix that."
             ) from exc
 
         client = paramiko.SSHClient()
         client.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-        try:
-            client.connect(
-                hostname="127.0.0.1",
-                port=vps.ssh_port,
-                username="root",
-                password=vps.root_pass,
-                timeout=timeout,
-                banner_timeout=max(timeout, 30.0),
-                auth_timeout=max(timeout, 30.0),
-                allow_agent=False,
-                look_for_keys=False,
-            )
-        except paramiko.AuthenticationException as exc:
-            client.close()
-            raise VPSRuntimeError(
-                "The guest refused the stored root password. Reinstall the machine "
-                "(`>reinstall @user`) to rebuild it."
-            ) from exc
-        except Exception as exc:  # noqa: BLE001 - paramiko raises many socket types
-            client.close()
-            raise VPSRuntimeError(
-                "Could not reach the guest over SSH. It may still be booting — try again "
-                "in a minute."
-            ) from exc
-        return client
+        host = self.connect_host(vps)
+        last: Exception | None = None
+        for port in self._resolve_ports(vps):
+            try:
+                client.connect(
+                    hostname=host,
+                    port=port,
+                    username="root",
+                    password=vps.root_pass,
+                    timeout=timeout,
+                    banner_timeout=max(timeout, 40.0),
+                    auth_timeout=max(timeout, 40.0),
+                    allow_agent=False,
+                    look_for_keys=False,
+                )
+            except paramiko.AuthenticationException as exc:
+                client.close()
+                raise VPSRuntimeError(
+                    "The guest refused the stored root password. Rebuild the machine "
+                    "(`>reinstall @user`) to get a fresh one."
+                ) from exc
+            except Exception as exc:  # noqa: BLE001 - paramiko raises many socket types
+                last = exc
+                continue
+            if port != vps.ssh_port:
+                vps.ssh_port = port
+            return client
+        client.close()
+        raise VPSRuntimeError(
+            f"Could not reach the guest over SSH ({last}). It may still be booting - "
+            "try again in a minute."
+        )
 
     def _exec_guest(self, vps: VPS, script: str, *, timeout: float = 180.0) -> str:
         client = self._guest_client(vps)
@@ -459,6 +688,9 @@ class DockerManager:
 
     async def exec_guest(self, vps: VPS, script: str, *, timeout: float = 180.0) -> str:
         return await asyncio.to_thread(self._exec_guest, vps, script, timeout=timeout)
+
+    def _marks(self, text: str) -> dict[str, str]:
+        return {key: value.strip() for key, value in MARK_RE.findall(text)}
 
     async def set_identity(self, vps: VPS) -> bool:
         """Give the guest its MIRACLE hostname so the prompt reads right."""
@@ -488,49 +720,158 @@ echo MIRACLE_HOSTNAME=$(hostname)
             return False
         return "MIRACLE_PASS=ok" in output
 
+    # ------------------------------------------------------------ guest facts
+    async def guest_os(self, vps: VPS) -> str:
+        try:
+            output = await self.exec_guest(
+                vps, "sed -n 's/^PRETTY_NAME=\"\\(.*\\)\"/\\1/p' /etc/os-release | head -n 1",
+                timeout=45,
+            )
+        except VPSRuntimeError:
+            return ""
+        return output.strip().splitlines()[0][:80] if output.strip() else ""
+
+    async def guest_stats(self, vps: VPS) -> dict[str, float | str]:
+        """CPU, RAM, swap, disk, load and uptime, read from inside the guest."""
+        try:
+            output = await self.exec_guest(vps, GUEST_STATS, timeout=90)
+        except VPSRuntimeError as exc:
+            raise VPSRuntimeError(str(exc)) from exc
+        marks = self._marks(output)
+        if "CPU" not in marks:
+            raise VPSRuntimeError("The guest did not report any statistics.")
+
+        def num(key: str, default: float = 0.0) -> float:
+            try:
+                return float(marks.get(key, default))
+            except ValueError:
+                return default
+
+        mem_total = num("MEM_TOTAL_KB") / 1024
+        mem_avail = num("MEM_AVAIL_KB") / 1024
+        return {
+            "cpu": num("CPU"),
+            "cores": int(num("CORES", vps.cores)),
+            "ram_total": mem_total or float(vps.ram),
+            "ram_used": max(mem_total - mem_avail, 0.0),
+            "swap_total": num("SWAP_TOTAL_KB") / 1024,
+            "swap_used": max(num("SWAP_TOTAL_KB") - num("SWAP_FREE_KB"), 0.0) / 1024,
+            "disk_total": num("DISK_TOTAL_KB") / 1024 / 1024,
+            "disk_used": num("DISK_USED_KB") / 1024 / 1024,
+            "uptime": num("UPTIME"),
+            "load": marks.get("LOAD", ""),
+            "kernel": marks.get("KERNEL", ""),
+            "os": marks.get("OS", ""),
+            "procs": int(num("PROCS")),
+        }
+
+    async def qemu_check(self, vps: VPS) -> str | None:
+        """Name of the QEMU package/process found inside the guest, if any."""
+        try:
+            output = await self.exec_guest(vps, QEMU_PROBE, timeout=90)
+        except VPSRuntimeError:
+            return None
+        return self._marks(output).get("QEMU") or None
+
     # ------------------------------------------------------------------ sshx
     async def install_sshx(self, vps: VPS) -> bool:
         try:
-            output = await self.exec_guest(vps, SSHX_INSTALL, timeout=300)
+            output = await self.exec_guest(vps, SSHX_INSTALL, timeout=420)
         except VPSRuntimeError:
             return False
         return "MIRACLE_SSHX=installed" in output or "MIRACLE_SSHX=already-installed" in output
 
-    async def start_terminal(self, vps: VPS, *, timeout: float = 300.0) -> str:
-        state = await self.probe(vps)
+    async def start_session(
+        self, vps: VPS, *, opened_by: int = 0, timeout: float = 300.0
+    ) -> tuple[str, str, int]:
+        """Start a NEW sshx session and return (session id, url, pid).
+
+        Existing sessions keep running: the guest is never `pkill`ed, so a
+        machine can hold as many terminals as you open.
+        """
+        return await asyncio.to_thread(self._session_sync, vps, opened_by, timeout)
+
+    def _session_sync(
+        self, vps: VPS, opened_by: int, timeout: float
+    ) -> tuple[str, str, int]:
+        state = self._probe_sync(vps)
+        if state.status == "paused":
+            raise VPSRuntimeError(
+                "This VPS is suspended. Press RESUME first, then open a terminal."
+            )
         if state.status != "running":
             raise VPSRuntimeError(
                 "The machine is not running, so there is nothing to open a terminal on. "
                 "Press RESUME first."
             )
-        return await asyncio.to_thread(self._terminal_sync, vps, timeout)
 
-    def _terminal_sync(self, vps: VPS, timeout: float) -> str:
-        try:
-            text = self._exec_guest(vps, SSHX_START, timeout=timeout)
-        except VPSRuntimeError as exc:
-            raise VPSRuntimeError(str(exc)) from exc
-
-        match = SSHX_URL_RE.search(text)
-        if match:
-            log.info("sshx terminal opened for %s", vps.name)
-            return match.group(0)
-
-        marks = {key: value.strip() for key, value in MARK_RE.findall(text)}
+        session_id = random_session_id()
+        script = SSHX_START.replace("__SID__", session_id)
+        text = self._exec_guest(vps, script, timeout=timeout)
+        marks = self._marks(text)
         if marks.get("SSHX_ERROR") == "not-installed":
             raise VPSRuntimeError(
                 "sshx is not installed in this guest yet. It installs automatically on "
-                "boot — run `>repair @user`, or press TERMINAL again in a minute."
+                "boot - run `>repair @user`, then try again."
             )
-        detail = marks.get("SSHX_ERROR") or text
-        raise VPSRuntimeError(
-            "sshx did not publish a link.\n"
-            f"```{(detail.strip() or 'no output from the guest')[:700]}```\n"
-            "Check that the machine can reach sshx.io."
-        )
+        match = SSHX_URL_RE.search(text)
+        if not match:
+            detail = marks.get("SSHX_ERROR") or text
+            raise VPSRuntimeError(
+                "sshx did not publish a link.\n"
+                f"```{(detail.strip() or 'no output from the guest')[:700]}```\n"
+                "Check that the machine can reach sshx.io."
+            )
+        pid = int(marks.get("PID", 0) or 0)
+        log.info("sshx session %s open on %s (pid %s)", session_id, vps.name, pid)
+        return session_id, match.group(0), pid
 
-    async def stop_terminal(self, vps: VPS) -> None:
-        try:
-            await self.exec_guest(vps, "pkill -x sshx >/dev/null 2>&1 || true", timeout=30)
-        except VPSRuntimeError:
-            log.debug("Could not stop sshx for %s", vps.name, exc_info=True)
+    async def session_alive(self, vps: VPS, pid: int) -> bool:
+        if not pid:
+            return False
+
+        def _run() -> bool:
+            try:
+                text = self._exec_guest(
+                    vps, f"kill -0 {int(pid)} 2>/dev/null && echo MIRACLE_ALIVE=1 || echo MIRACLE_ALIVE=0",
+                    timeout=45,
+                )
+            except VPSRuntimeError:
+                return False
+            return "MIRACLE_ALIVE=1" in text
+
+        return await asyncio.to_thread(_run)
+
+    async def stop_session(self, vps: VPS, pid: int) -> bool:
+        if not pid:
+            return False
+
+        def _run() -> bool:
+            try:
+                text = self._exec_guest(
+                    vps,
+                    f"kill -TERM {int(pid)} 2>/dev/null; sleep 1; "
+                    f"kill -0 {int(pid)} 2>/dev/null && kill -9 {int(pid)} 2>/dev/null; "
+                    "echo MIRACLE_KILLED=1",
+                    timeout=60,
+                )
+            except VPSRuntimeError:
+                return False
+            return "MIRACLE_KILLED=1" in text
+
+        return await asyncio.to_thread(_run)
+
+    async def stop_all_sessions(self, vps: VPS, pids: list[int]) -> None:
+        for pid in pids:
+            await self.stop_session(vps, pid)
+
+
+__all__ = [
+    "DockerManager",
+    "GUEST_SSH_PORTS",
+    "VMState",
+    "VPSRuntimeError",
+    "random_password",
+    "random_session_id",
+    "random_vm_name",
+]

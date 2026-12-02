@@ -1,4 +1,9 @@
-"""VM lifecycle: `>create` wizard, deploy, panel, credentials, sshx, power."""
+"""Machine lifecycle: `>create` wizard, animated deploy, panel, terminals, power.
+
+Access is sshx only - there is no SSH command, no SSH port in any embed and no
+VNC anywhere.  Every `sshx` call (or every NEW TERMINAL press) starts an extra
+session inside the same machine and leaves the existing ones running.
+"""
 
 from __future__ import annotations
 
@@ -11,40 +16,63 @@ import discord
 from discord.ext import commands
 
 from core.checks import is_staff
-from core.distros import Distro, distro_choices, get_distro
+from core.distros import distro_choices, get_distro
 from core.docker_manager import VPSRuntimeError, random_password, random_vm_name
-from core.provisioning import provision_vps
-from core.store import STATE_INSTALLING, STATE_OFF, STATE_RUNNING, STATE_SUSPENDED, VPS
+from core.emoji import icon
+from core.provisioning import create_machine, provision_vps
+from core.store import (
+    STATE_INSTALLING,
+    STATE_OFF,
+    STATE_RUNNING,
+    STATE_SUSPENDED,
+    Session,
+    VPS,
+)
 from core.ui import (
     ConfirmView,
+    DeployAnimator,
     ManageView,
     create_prompt_embed,
-    credentials_embed,
     error_embed,
     info_embed,
     ok_embed,
+    sessions_embed,
+    stats_embed,
+    suspended_embed,
     terminal_embed,
+    truncate,
     vps_manage_embed,
+    vps_ready_embed,
+    warn_embed,
 )
-from core.utils import iso, truncate, utcnow
+from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle.vps")
 
 
 # ---------------------------------------------------------------------------
-# >create @user  ->  pick the OS  ->  deploy
+# >create @user  ->  pick the OS and the node  ->  deploy (animated)
 # ---------------------------------------------------------------------------
 class CreateView(discord.ui.View):
-    """One spec for everybody: the only choice is the operating system."""
+    """One spec for everybody: the only choices are the OS and the node."""
 
-    def __init__(self, cog: "VPSCog", author: discord.abc.User, member: discord.Member, distro_key: str) -> None:
-        super().__init__(timeout=240)
+    def __init__(
+        self,
+        cog: "VPSCog",
+        author: discord.abc.User,
+        member: discord.Member,
+        distro_key: str,
+        node: str,
+    ) -> None:
+        super().__init__(timeout=300)
         self.cog = cog
         self.author = author
         self.member = member
         self.distro_key = distro_key
+        self.node = node
+        settings = cog.bot.settings
 
-        select = discord.ui.Select(
+        os_select = discord.ui.Select(
             placeholder="Choose the operating system…",
             row=0,
             options=[
@@ -52,46 +80,66 @@ class CreateView(discord.ui.View):
                     label=distro.label,
                     value=distro.key,
                     description=distro.release,
-                    emoji=distro.emoji,
                     default=distro.key == distro_key,
                 )
                 for distro in distro_choices()
             ],
         )
-        select.callback = self._choose
-        self.add_item(select)
+        os_select.callback = self._choose_os
+        self.add_item(os_select)
 
-        deploy = discord.ui.Button(label="Deploy", emoji="🚀", style=discord.ButtonStyle.success, row=1)
+        if settings.multi_node:
+            node_select = discord.ui.Select(
+                placeholder="Choose the node…",
+                row=1,
+                options=[
+                    discord.SelectOption(
+                        label=item.label,
+                        value=item.name,
+                        description=(item.docker_host or "local Docker")[:100],
+                        default=item.name == node,
+                    )
+                    for item in settings.nodes
+                ],
+            )
+            node_select.callback = self._choose_node
+            self.add_item(node_select)
+
+        deploy = discord.ui.Button(
+            label="Deploy", emoji=icon("rocket"), style=discord.ButtonStyle.success, row=2
+        )
         deploy.callback = self._deploy
         self.add_item(deploy)
 
-        cancel = discord.ui.Button(label="Cancel", emoji="✖️", style=discord.ButtonStyle.secondary, row=1)
+        cancel = discord.ui.Button(
+            label="Cancel", emoji=icon("error"), style=discord.ButtonStyle.secondary, row=2
+        )
         cancel.callback = self._cancel
         self.add_item(cancel)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author.id:
             await interaction.response.send_message(
-                "Run `>create` yourself to deploy a machine.", ephemeral=True
+                "Run `create` yourself to deploy a machine.", ephemeral=True
             )
             return False
         return True
 
-    def _summary(self) -> discord.Embed:
-        settings = self.cog.bot.settings
+    def summary(self) -> discord.Embed:
         return create_prompt_embed(
             self.member,
-            node=settings.default_node,
+            settings=self.cog.bot.settings,
             distro=self.distro_key,
-            ram=settings.vps_ram,
-            cores=settings.vps_cores,
-            disk=settings.vps_disk,
-            renew=True,
+            node=self.node,
         )
 
-    async def _choose(self, interaction: discord.Interaction) -> None:
+    async def _choose_os(self, interaction: discord.Interaction) -> None:
         self.distro_key = interaction.data["values"][0]  # type: ignore[index]
-        await interaction.response.edit_message(embed=self._summary(), view=self)
+        await interaction.response.edit_message(embed=self.summary(), view=self)
+
+    async def _choose_node(self, interaction: discord.Interaction) -> None:
+        self.node = interaction.data["values"][0]  # type: ignore[index]
+        await interaction.response.edit_message(embed=self.summary(), view=self)
 
     async def _cancel(self, interaction: discord.Interaction) -> None:
         for child in self.children:
@@ -108,7 +156,12 @@ class CreateView(discord.ui.View):
                 child.disabled = True
         await interaction.response.edit_message(view=self)
         self.stop()
-        await self.cog.deploy(self.member, self.distro_key, channel=interaction.channel)
+        await self.cog.deploy(
+            self.member,
+            self.distro_key,
+            node=self.node,
+            channel=interaction.channel,
+        )
 
 
 class VPSCog(commands.Cog):
@@ -124,9 +177,7 @@ class VPSCog(commands.Cog):
         if member is not None and member.id != ctx.author.id:
             if not self.bot.is_staff(ctx.author):
                 await ctx.reply(
-                    embed=error_embed(
-                        "Not allowed", "Only staff can act on another member's machine."
-                    ),
+                    embed=error_embed("Not allowed", "Only staff can act on another member's machine."),
                     mention_author=False,
                 )
                 return None
@@ -153,6 +204,25 @@ class VPSCog(commands.Cog):
                 return name
         raise VPSRuntimeError("Could not generate a unique machine name.")
 
+    async def _send_panel(
+        self, destination: discord.abc.Messageable, vps: VPS
+    ) -> Optional[discord.Message]:
+        state = await self.bot.docker.probe(vps)
+        stats = None
+        if state.status == "running" and not vps.is_suspended:
+            try:
+                stats = await self.bot.docker.guest_stats(vps)
+            except VPSRuntimeError:
+                stats = None
+        view = ManageView(self.bot, vps.name)
+        view.apply_state(state, suspended=vps.is_suspended)
+        try:
+            return await destination.send(
+                embed=vps_manage_embed(vps, state, self.bot.settings, stats), view=view
+            )
+        except discord.HTTPException:
+            return None
+
     # ---------------------------------------------------------------- create
     @commands.command(name="create", aliases=["deploy", "new"])
     @commands.guild_only()
@@ -177,36 +247,31 @@ class VPSCog(commands.Cog):
             )
             return
 
-        distro_key = self.bot.settings.default_distro
-        view = CreateView(self, ctx.author, member, distro_key)
-        await ctx.reply(embed=view._summary(), view=view, mention_author=False)
+        settings = self.bot.settings
+        view = CreateView(self, ctx.author, member, settings.default_distro, settings.default_node)
+        await ctx.reply(embed=view.summary(), view=view, mention_author=False)
 
     async def deploy(
         self,
         member: discord.Member,
         distro_key: str,
         *,
+        node: Optional[str] = None,
         channel: Optional[discord.abc.Messageable] = None,
-        message: Optional[discord.Message] = None,
     ) -> Optional[VPS]:
-        """Build the container, wait for it, then hand over the credentials."""
+        """Build the container, animate the progress, then hand over the panel."""
         bot = self.bot
         settings = bot.settings
         distro = get_distro(distro_key)
+        node_name = node or settings.default_node
+        node_obj = settings.node(node_name)
 
-        async def update(embed: discord.Embed) -> None:
-            if message is not None:
-                try:
-                    await message.edit(embed=embed, view=None)
-                    return
-                except discord.HTTPException:
-                    pass
-            if channel is not None:
-                await channel.send(embed=embed)
+        if not channel:
+            log.warning("Deploy called without a channel; the panel will only be DM'd")
 
         name = self._unique_name()
         password = random_password(24)
-        port = await asyncio.to_thread(bot.docker.pick_port, bot.store.used_ports())
+        port, alt_port = await asyncio.to_thread(bot.docker.pick_pair, bot.store.used_ports())
         vps = VPS(
             name=name,
             owner_id=member.id,
@@ -216,8 +281,9 @@ class VPSCog(commands.Cog):
             renew=True,
             root_pass=password,
             ssh_port=port,
+            alt_port=alt_port,
             distro=distro.key,
-            node=settings.default_node,
+            node=node_obj.name,
             container=name,
             volume=f"{name}_data",
             image=settings.image_for(distro.key),
@@ -228,64 +294,77 @@ class VPSCog(commands.Cog):
         )
         await bot.store.add(vps)
 
-        progress = discord.Embed(
-            title="🚀  Building your machine",
-            description=(
-                f"`{vps.name}` · {distro.emoji} **{distro.label}**\n"
-                f"**{settings.vps_ram // 1024} GB** RAM · **{settings.vps_cores}** vCPU · "
-                f"**{settings.vps_disk} GB** disk\n"
-                "─" * 18
-            ),
-            color=0x8B5CF6,
+        if channel is None:
+            return vps
+
+        message = await channel.send(
+            embed=create_prompt_embed(member, settings=settings, distro=distro.key, node=node_name)
         )
-        progress.add_field(name="Steps", value="`1` image\n`2` container\n`3` boot", inline=False)
-        await update(progress)
+        animator = DeployAnimator(
+            message, vps, node_label=node_obj.label, distro_key=distro.key
+        )
+        animator.set("queued - pulling the image", 5)
+        animator.start()
 
         try:
-            await bot.store.update(vps.name, last_state="pulling")
-            await bot.docker.create(vps)
-        except VPSRuntimeError as exc:
+            result = await create_machine(bot, vps, on_step=animator.set)
+        except Exception as exc:  # noqa: BLE001 - always show something
+            log.exception("Deployment of %s crashed", vps.name)
             await bot.store.update(vps.name, state=STATE_OFF, last_state="failed")
-            await update(
-                error_embed(
+            await animator.stop(
+                final=error_embed(
                     "Deployment failed",
-                    f"`{vps.name}` could not be created.\n```{truncate(str(exc), 900)}```\n"
-                    f"Clean it up with `>delete vps {member.mention}`.",
+                    f"`{vps.name}` could not be created.\n```{truncate(str(exc), 800)}```",
                 )
             )
             return None
 
-        await bot.store.update(vps.name, last_state="booting")
-        result = await provision_vps(bot, vps, notify=True, prepare=True)
-        if result.sshx:
-            await bot.store.update(vps.name, sshx_installed=True)
-
         fresh = bot.store.get(vps.name) or vps
         bot.add_view(ManageView(bot, vps.name))
-        state = await bot.docker.probe(fresh)
-        panel = vps_manage_embed(fresh, state, settings)
 
-        if not result.running:
-            await update(
-                error_embed(
+        if not (result.running and result.ssh_ready):
+            await animator.stop(
+                final=error_embed(
                     "Machine built, but it did not come up",
-                    "\n".join(result.errors) or "The container exited immediately.",
+                    truncate("\n\n".join(result.errors) or "The container exited immediately.", 1500)
+                    + f"\n\n-# clean up with `delete vps {member.mention}`",
                 )
             )
             return fresh
 
-        await update(panel)
-        if channel is not None:
-            note = "✅ Machine ready" if result.ssh_ready else "⏳ Machine booting"
-            await channel.send(
-                embed=ok_embed(
-                    note,
-                    f"{member.mention} your machine `{fresh.name}` is deployed "
-                    f"({distro.label}, {settings.spec_line}).\n"
-                    "Credentials were sent by DM — the panel above controls it.",
-                )
+        animator.set("ready - opening the panel", 100)
+        state = await bot.docker.probe(fresh)
+        panel_view = ManageView(bot, fresh.name)
+        panel_view.apply_state(state, suspended=False)
+        await animator.stop(
+            final=vps_manage_embed(fresh, state, settings, await self._safe_stats(fresh))
+        )
+        try:
+            await message.edit(view=panel_view)
+        except discord.HTTPException:
+            pass
+
+        try:
+            user = bot.get_user(member.id) or await bot.fetch_user(member.id)
+            await user.send(embed=vps_ready_embed(fresh, settings))
+        except (discord.HTTPException, AttributeError):
+            pass
+
+        await channel.send(
+            embed=ok_embed(
+                f"{icon('ok')} Machine deployed",
+                f"{member.mention} your machine `{fresh.name}` is online "
+                f"({distro.label}, {settings.spec_line}).\n"
+                f"Open the panel with `{settings.prefix}manage` - terminals are unlimited.",
             )
+        )
         return fresh
+
+    async def _safe_stats(self, vps: VPS) -> dict | None:
+        try:
+            return await self.bot.docker.guest_stats(vps)
+        except VPSRuntimeError:
+            return None
 
     # -------------------------------------------------------------- reinstall
     @commands.command(name="reinstall", aliases=["rebuild", "redeploy"])
@@ -300,7 +379,7 @@ class VPSCog(commands.Cog):
         confirm = ConfirmView(ctx.author.id, confirm_label="Rebuild")
         msg = await ctx.reply(
             embed=error_embed(
-                "⚠️ Confirm reinstall",
+                "Confirm reinstall",
                 f"`{vps.name}` will be destroyed and rebuilt from the same image.\n"
                 "Everything on its disk is lost.",
             ),
@@ -312,59 +391,53 @@ class VPSCog(commands.Cog):
             await msg.edit(embed=info_embed("Reinstall cancelled"), view=None)
             return
 
-        await msg.edit(
-            embed=info_embed("Rebuilding", f"Rebuilding `{vps.name}`…"), view=None
-        )
+        await msg.edit(embed=info_embed("Rebuilding", f"Rebuilding `{vps.name}`…"), view=None)
         password = random_password(24)
+        for session in vps.live_sessions:
+            await self.bot.docker.stop_session(vps, session.pid)
         try:
             await self.bot.docker.delete(vps)
             await self.bot.store.update(
                 vps.name,
                 root_pass=password,
                 state=STATE_INSTALLING,
-                sshx_url=None,
-                sshx_url_at=None,
+                sessions=[],
                 sshx_installed=False,
                 suspend_reason="",
                 suspended_at=None,
             )
-            await self.bot.docker.create(vps)
         except VPSRuntimeError as exc:
             await self.bot.store.update(vps.name, state=STATE_OFF)
             await msg.edit(embed=error_embed("Reinstall failed", truncate(str(exc), 900)))
             return
 
-        await self.bot.store.update(vps.name, root_pass=password, sshx_installed=False)
         fresh = self.bot.store.get(vps.name) or vps
-        result = await provision_vps(self.bot, fresh, notify=False)
+        result = await create_machine(self.bot, fresh)
+        fresh = self.bot.store.get(vps.name) or fresh
         await msg.edit(
             embed=vps_manage_embed(
-                fresh, await self.bot.docker.probe(fresh), self.bot.settings
+                fresh,
+                await self.bot.docker.probe(fresh),
+                self.bot.settings,
+                await self._safe_stats(fresh) if result.ssh_ready else None,
             )
         )
         try:
             owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
-            await owner.send(embed=credentials_embed(fresh, self.bot.settings))
-            if result.ssh_ready:
-                await owner.send(embed=ok_embed("Rebuild finished", f"`{fresh.name}` is online again."))
+            await owner.send(embed=vps_ready_embed(fresh, self.bot.settings))
         except (discord.HTTPException, AttributeError):
             pass
 
     # ------------------------------------------------------------------ panel
     @commands.command(name="manage", aliases=["panel", "control"])
     @commands.guild_only()
-    async def manage(
-        self, ctx: commands.Context, member: Optional[discord.Member] = None
-    ) -> None:
+    async def manage(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
         """Open the control panel (buttons for everything)."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
-        state = await self.bot.docker.probe(vps)
-        view = ManageView(self.bot, vps.name)
-        await ctx.reply(
-            embed=vps_manage_embed(vps, state, self.bot.settings), view=view, mention_author=False
-        )
+        async with ctx.typing():
+            await self._send_panel(ctx, vps)
 
     @commands.command(name="myvps", aliases=["me", "mine"])
     @commands.guild_only()
@@ -380,128 +453,190 @@ class VPSCog(commands.Cog):
         if vps is None:
             return
         state = await self.bot.docker.probe(vps)
+        stats = None
+        if state.status == "running" and not vps.is_suspended:
+            stats = await self._safe_stats(vps)
         await ctx.reply(
-            embed=vps_manage_embed(vps, state, self.bot.settings), mention_author=False
+            embed=vps_manage_embed(vps, state, self.bot.settings, stats), mention_author=False
         )
 
-    # -------------------------------------------------------------------- ssh
-    @commands.command(name="ssh", aliases=["creds", "credentials"])
-    @commands.guild_only()
-    async def ssh(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Send the SSH credentials by DM."""
-        vps = await self._resolve_vps(ctx, member)
-        if vps is None:
-            return
-        target = ctx.author
-        try:
-            await target.send(embed=credentials_embed(vps, self.bot.settings))
-        except discord.Forbidden:
+    # -------------------------------------------------------------- terminals
+    async def _new_session(
+        self, ctx: commands.Context, vps: VPS, target: discord.abc.User
+    ) -> None:
+        if vps.is_suspended:
             await ctx.reply(
-                embed=error_embed(
-                    "DM could not be delivered",
-                    "Enable DMs from this server and try again — credentials are never "
-                    "posted in a channel.",
+                embed=warn_embed(
+                    f"{icon('lock')} VPS suspended",
+                    f"`{vps.name}` is frozen, so no terminal can be opened.\n"
+                    f"Run `{ctx.prefix}resume` or press RESUME on the panel first.",
                 ),
                 mention_author=False,
             )
             return
-        await ctx.reply(
-            embed=ok_embed("🔐 Credentials sent", "Check your DMs."), mention_author=False
-        )
-
-    # ------------------------------------------------------------------- sshx
-    @commands.command(name="sshx", aliases=["terminal", "webterm", "shell"])
-    @commands.guild_only()
-    @commands.cooldown(2, 60, commands.BucketType.user)
-    async def sshx(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Open an sshx browser terminal inside the machine and DM the link."""
-        vps = await self._resolve_vps(ctx, member)
-        if vps is None:
-            return
         async with ctx.typing():
             try:
-                url = await self.bot.docker.start_terminal(vps)
+                session_id, url, pid = await self.bot.docker.start_session(
+                    vps, opened_by=target.id
+                )
             except VPSRuntimeError as exc:
                 await ctx.reply(
                     embed=error_embed("Terminal failed", truncate(str(exc), 1500)),
                     mention_author=False,
                 )
                 return
-            await self.bot.store.update(vps.name, sshx_url=url, sshx_url_at=iso(utcnow()))
+            session = Session(
+                id=session_id,
+                url=url,
+                started_at=iso(utcnow()),
+                opened_by=target.id,
+                pid=pid,
+            )
+            await self.bot.store.add_session(vps.name, session)
+            dropped = await self.bot.limit_sessions(vps)
+
+        fresh = self.bot.store.get(vps.name) or vps
         try:
-            await ctx.author.send(embed=terminal_embed(vps, url))
-        except discord.Forbidden:
+            await target.send(embed=terminal_embed(fresh, url, session))
+        except (discord.Forbidden, discord.HTTPException):
             await ctx.reply(
-                embed=error_embed(
-                    "DM could not be delivered",
-                    "Enable DMs from this server and run the command again.",
+                embed=warn_embed(
+                    f"{icon('laptop')} Terminal {session_id}",
+                    f"{url}\n-# your DMs are closed, so the link is here instead",
                 ),
                 mention_author=False,
             )
             return
+        extra = f"\n-# oldest session closed ({dropped})" if dropped else ""
         await ctx.reply(
             embed=ok_embed(
-                "🖥️ Terminal ready",
-                f"Your sshx link for `{vps.name}` was sent to your DMs.\n"
-                "-# Run the command again for a fresh link.",
+                f"{icon('ok')} Terminal {session_id} ready",
+                f"Sent to your DMs. `{fresh.name}` now has **{len(fresh.live_sessions)}** "
+                f"session(s) open - run `{ctx.prefix}sshx` again for another one.{extra}",
             ),
             mention_author=False,
         )
 
-    # --------------------------------------------------------------- password
-    @commands.command(name="password", aliases=["passwd", "repass"])
+    @commands.command(name="sshx", aliases=["terminal", "webterm", "shell"])
     @commands.guild_only()
-    async def password(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Generate a new random root password and apply it in the guest."""
+    @commands.cooldown(3, 60, commands.BucketType.user)
+    async def sshx(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Open a NEW sshx browser terminal - existing sessions keep running."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
-        async with ctx.typing():
-            new_password = random_password(24)
-            applied = await self.bot.docker.change_password(vps, new_password)
-            if not applied:
-                await ctx.reply(
-                    embed=error_embed(
-                        "Could not change the password",
-                        "The machine must be running and reachable over SSH. Resume it and retry.",
-                    ),
-                    mention_author=False,
-                )
-                return
-            await self.bot.store.update(vps.name, root_pass=new_password)
-        vps.root_pass = new_password
-        try:
-            await ctx.author.send(embed=credentials_embed(vps, self.bot.settings))
-        except discord.Forbidden:
-            pass
+        await self._new_session(ctx, vps, ctx.author)
+
+    @commands.command(name="sessions", aliases=["terminals", "links"])
+    @commands.guild_only()
+    async def sessions(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Every terminal currently open on the machine."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        await ctx.reply(embed=sessions_embed(vps), mention_author=False)
+
+    @commands.command(name="endsession", aliases=["closeterm", "endshell"])
+    @commands.guild_only()
+    async def endsession(
+        self, ctx: commands.Context, session_id: str, member: Optional[discord.Member] = None
+    ) -> None:
+        """Close one terminal by its id (`sessions` shows the ids)."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        found = next(
+            (s for s in vps.sessions if s.id.lower() == session_id.lower().strip()),
+            None,
+        )
+        if found is None:
+            await ctx.reply(
+                embed=error_embed(
+                    "No such session",
+                    f"`{session_id}` is not open. Run `{ctx.prefix}sessions` to see the ids.",
+                ),
+                mention_author=False,
+            )
+            return
+        await self.bot.docker.stop_session(vps, found.pid)
+        keep = [s for s in vps.sessions if s.id != found.id]
+        await self.bot.store.drop_sessions(vps.name, keep=keep)
         await ctx.reply(
             embed=ok_embed(
-                "🔑 Password rotated",
-                f"A new random password is live on `{vps.name}` and was sent to your DMs.",
+                "Terminal closed",
+                f"Session `{found.id}` was ended. {len(keep)} still open.",
             ),
             mention_author=False,
         )
+
+    @commands.command(name="endall", aliases=["closeterms"])
+    @commands.guild_only()
+    async def endall(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Close every terminal on the machine."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        count = len(vps.live_sessions)
+        for session in vps.live_sessions:
+            await self.bot.docker.stop_session(vps, session.pid)
+        await self.bot.store.drop_sessions(vps.name, keep=[])
+        await ctx.reply(
+            embed=ok_embed("Terminals closed", f"Ended **{count}** session(s)."),
+            mention_author=False,
+        )
+
+    # ------------------------------------------------------------------ stats
+    @commands.command(name="usage", aliases=["live", "meter"])
+    @commands.guild_only()
+    async def usage(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+        """Live CPU, RAM and disk, read from inside the guest."""
+        vps = await self._resolve_vps(ctx, member)
+        if vps is None:
+            return
+        if vps.is_suspended:
+            await ctx.reply(
+                embed=warn_embed(
+                    f"{icon('lock')} VPS suspended",
+                    "A frozen machine cannot report statistics. Resume it first.",
+                ),
+                mention_author=False,
+            )
+            return
+        async with ctx.typing():
+            state = await self.bot.docker.probe(vps)
+            stats = await self._safe_stats(vps)
+        await ctx.reply(embed=stats_embed(vps, stats, state), mention_author=False)
 
     # ------------------------------------------------------------------ power
     @commands.command(name="suspend", aliases=["pause", "freeze"])
     @commands.guild_only()
     async def suspend(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Freeze the machine in place (memory kept)."""
+        """Freeze the machine with `docker pause` - memory and disk are kept."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
-        await self.bot.docker.suspend(vps)
-        await self.bot.store.update(
-            vps.name,
-            state=STATE_SUSPENDED,
-            suspend_reason=f"Suspended by {ctx.author}",
-            suspended_at=iso(utcnow()),
-        )
+        if vps.is_suspended:
+            await ctx.reply(
+                embed=info_embed("Already suspended", f"`{vps.name}` is frozen right now."),
+                mention_author=False,
+            )
+            return
+        async with ctx.typing():
+            try:
+                await self.bot.docker.suspend(vps)
+            except VPSRuntimeError as exc:
+                await ctx.reply(embed=error_embed("Could not suspend", str(exc)), mention_author=False)
+                return
+            await self.bot.store.update(
+                vps.name,
+                state=STATE_SUSPENDED,
+                suspend_reason=f"suspended by {ctx.author}",
+                suspended_at=iso(utcnow()),
+            )
+        fresh = self.bot.store.get(vps.name) or vps
         await ctx.reply(
-            embed=ok_embed(
-                "⏸️ Machine suspended",
-                f"`{vps.name}` is frozen with its memory intact. `{ctx.prefix}resume` continues "
-                "the same session.",
+            embed=suspended_embed(
+                fresh, f"suspended by {ctx.author}", by_system=False
             ),
             mention_author=False,
         )
@@ -509,20 +644,24 @@ class VPSCog(commands.Cog):
     @commands.command(name="resume", aliases=["unpause", "thaw", "start", "boot"])
     @commands.guild_only()
     async def resume(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Continue a suspended machine."""
+        """Continue a suspended machine exactly where it stopped."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
         async with ctx.typing():
-            await self.bot.docker.resume(vps)
+            try:
+                await self.bot.docker.resume(vps)
+            except VPSRuntimeError as exc:
+                await ctx.reply(embed=error_embed("Could not resume", str(exc)), mention_author=False)
+                return
             await self.bot.store.update(
                 vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
             )
             self.bot.schedule_recovery(vps.name)
         await ctx.reply(
             embed=ok_embed(
-                "▶️ Machine running",
-                f"`{vps.name}` is live again. `{ctx.prefix}sshx` opens a browser terminal.",
+                f"{icon('running')} Machine running",
+                f"`{vps.name}` is live again. `{ctx.prefix}sshx` opens a terminal.",
             ),
             mention_author=False,
         )
@@ -530,18 +669,22 @@ class VPSCog(commands.Cog):
     @commands.command(name="restart", aliases=["reboot"])
     @commands.guild_only()
     async def restart(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Restart the machine."""
+        """Reboot the machine."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
         async with ctx.typing():
-            await self.bot.docker.restart(vps)
+            try:
+                await self.bot.docker.restart(vps)
+            except VPSRuntimeError as exc:
+                await ctx.reply(embed=error_embed("Could not restart", str(exc)), mention_author=False)
+                return
             await self.bot.store.update(
                 vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
             )
             self.bot.schedule_recovery(vps.name)
         await ctx.reply(
-            embed=ok_embed("🔄 Machine restarted", f"`{vps.name}` is rebooting."),
+            embed=ok_embed(f"{icon('refresh')} Rebooting", f"`{vps.name}` is restarting."),
             mention_author=False,
         )
 
@@ -549,7 +692,7 @@ class VPSCog(commands.Cog):
     @commands.guild_only()
     @is_staff()
     async def stop(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Power the machine down gently (keeps the disk)."""
+        """Power the machine off (keeps the disk). Staff only."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
@@ -558,8 +701,8 @@ class VPSCog(commands.Cog):
             await self.bot.store.update(vps.name, state=STATE_OFF, last_state="stopped")
         await ctx.reply(
             embed=ok_embed(
-                "⏹️ Machine stopped",
-                f"`{vps.name}` is powered off. Its disk is kept — `{ctx.prefix}resume` boots it.",
+                f"{icon('stop')} Machine stopped",
+                f"`{vps.name}` is powered off. Its disk is kept - `{ctx.prefix}resume` boots it.",
             ),
             mention_author=False,
         )
@@ -568,31 +711,43 @@ class VPSCog(commands.Cog):
     @commands.command(name="repair", aliases=["fix", "recover"])
     @commands.guild_only()
     async def repair(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Bring a machine back up, re-apply its hostname and reinstall sshx."""
+        """Bring the machine back up, re-apply its hostname and reinstall sshx."""
         vps = await self._resolve_vps(ctx, member)
         if vps is None:
             return
         async with ctx.typing():
             state = await self.bot.docker.probe(vps)
-            if state.status == "paused":
-                await self.bot.docker.resume(vps)
-            elif state.status != "running":
-                try:
+            try:
+                if state.status == "paused":
                     await self.bot.docker.resume(vps)
-                except VPSRuntimeError:
+                elif state.status != "running":
+                    await self.bot.docker.resume(vps)
+            except VPSRuntimeError:
+                try:
                     await self.bot.docker.create(vps)
+                except VPSRuntimeError as exc:
+                    await ctx.reply(
+                        embed=error_embed("Repair failed", truncate(str(exc), 900)),
+                        mention_author=False,
+                    )
+                    return
             await self.bot.store.update(
                 vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
             )
             result = await provision_vps(self.bot, vps, notify=False)
-        status = "✅ online" if result.running and result.ssh_ready else "⏳ still booting"
-        embed = ok_embed(
-            "🛠️ Repair finished",
-            f"`{vps.name}` is {status}.\n"
-            f"hostname {'applied' if result.hostname else 'pending'} · "
-            f"sshx {'installed' if result.sshx else 'will retry'}",
+        status = (
+            f"{icon('ok')} online" if result.running and result.ssh_ready else f"{icon('hourglass')} still booting"
         )
-        await ctx.reply(embed=embed, mention_author=False)
+        await ctx.reply(
+            embed=ok_embed(
+                f"{icon('tools')} Repair finished",
+                f"`{vps.name}` is {status}.\n"
+                f"hostname {'applied' if result.hostname else 'pending'} · "
+                f"sshx {'installed' if result.sshx else 'will retry'} · "
+                f"guest OS `{result.guest_os or vps.guest_os or 'unknown'}`",
+            ),
+            mention_author=False,
+        )
 
     # ------------------------------------------------------------------- logs
     @commands.command(name="logs", aliases=["console"])
@@ -606,7 +761,7 @@ class VPSCog(commands.Cog):
         tail = await self.bot.docker.logs(vps, 25)
         await ctx.reply(
             embed=info_embed(
-                f"📜 {vps.name}",
+                f"{icon('scroll')} {vps.name}",
                 f"```{truncate(tail.replace('`', ''), 1800) or 'no output yet'}```",
             ),
             mention_author=False,

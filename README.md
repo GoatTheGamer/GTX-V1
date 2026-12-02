@@ -1,44 +1,45 @@
 # Miracle VM1
 
-A premium Discord bot that deploys real KVM virtual machines for your members.
-One command (`>create @user`), one specification, four operating systems, and a
-control panel with buttons.
+Discord front end for KVM virtual machines built from QEMU-in-Docker images.
+Every machine is one container, so `free -h`, `df -h` and `neofetch` inside it
+report **that machine's** RAM, disk and CPU - never the host's.
 
-- **Engine** — Docker. Every machine is one container built from a
-  *QEMU-in-Docker* image, so it boots a real virtual machine with its own
-  kernel and disk.
-- **Specification** — the same for everybody: **128 GB RAM · 4 vCPU · 150 GB
-  disk**. No wizard steps, no per-member differences.
-- **Systems** — Ubuntu 22.04, Ubuntu 24.04, Debian 12, Debian 13.
-- **Access** — SSH with a randomly generated root password (sent by DM) and an
-  **sshx** browser terminal that is installed inside the guest automatically.
-- **Protection** — if somebody powers the machine off from inside, it is frozen
-  and marked suspended instead of being lost. `RESUME` brings it straight back.
-- **No VNC.** Only SSH is published; there is no VNC port anywhere.
+Access is an **sshx browser terminal**, started inside the guest. There is no
+SSH command, no published SSH-only workflow and no VNC port anywhere.
+
+```
+Standard machine   6 GB RAM · 4 vCPU · 150 GB disk
+Operating systems  Debian 13 · Debian 12 · Ubuntu 22.04 · Ubuntu 24.04
+Terminals          unlimited per machine, each one independent
+Guards             exit detector (freeze instead of shutdown) + QEMU guard
+```
 
 ## Install
 
-On a fresh Debian/Ubuntu host (root, with `/dev/kvm` available):
-
 ```sh
+unzip GTX-V1.zip
+cd GTX-V1
 sudo ./scripts/install.sh
 ```
 
-The installer asks for everything it needs — bot token, your Discord user ID,
-public IP, prefix, the machine spec, optional alert channel — then it installs
-Docker and Python, creates the virtualenv, writes `.env` (mode 600), registers
-the `miracle` systemd service, starts it and **shows the live logs**.
+The installer asks for the settings (token, owner ID, public IP, spec, nodes),
+installs Docker and Python, builds the virtualenv, registers the `miracle`
+systemd service, starts the bot and shows its logs.
 
-Day-to-day:
+Useful flags: `--keep-env` (reuse `.env`), `--no-service` (no systemd unit),
+`--help`.
+
+## Without the installer
 
 ```sh
-systemctl status miracle      # is it running?
-journalctl -u miracle -f      # live logs
-systemctl restart miracle     # after editing .env
-sudo ./scripts/update.sh      # refresh dependencies + restart
-sudo ./scripts/token-fix.sh   # replace the token
-./scripts/fix.sh --diagnose   # docker, KVM, images, fleet, logs
+sh scripts/setup-env.sh                     # asks for every .env value
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+nohup .venv/bin/python bot.py > miracle.log 2>&1 &
+tail -f miracle.log
 ```
+
+Requirements: Docker with `/dev/kvm`, Python 3.10+.
 
 ## Commands
 
@@ -46,103 +47,93 @@ Members:
 
 | Command | What it does |
 | --- | --- |
-| `>manage [@user]` | control panel with buttons |
-| `>myvps` | quick status of your machine |
-| `>info [@user]` | full details |
-| `>ssh [@user]` | SSH credentials by DM |
-| `>sshx [@user]` | browser terminal link by DM |
-| `>password [@user]` | rotate the root password |
-| `>suspend` / `>resume` | freeze / continue |
-| `>restart` | reboot |
-| `>repair` | bring it back, re-apply hostname, reinstall sshx |
+| `manage [@user]` | control panel with buttons and live stats |
+| `myvps` / `info [@user]` | quick status / full details |
+| `sshx [@user]` | open a **new** browser terminal (unlimited) |
+| `sessions [@user]` | every terminal currently open |
+| `endsession <id>` / `endall` | close one / all of them |
+| `usage [@user]` | live CPU, RAM, disk, load |
+| `suspend` / `resume` | freeze with `docker pause` / continue |
+| `restart` / `repair` | reboot / bring back and reinstall sshx |
 
 Staff:
 
 | Command | What it does |
 | --- | --- |
-| `>create @user` | deploy the standard machine (pick the OS) |
-| `>reinstall @user` | wipe and rebuild with a new password |
-| `>stop [@user]` | power down gently (disk kept) |
-| `>logs [@user]` | last container output |
-| `>delete vps @user\|all` | delete one machine or everything |
-| `>renew @user <y\|n>` | toggle auto-renew, reset the timer |
-| `>vpslist` | every machine with live state |
-| `>images` | configured OS images and whether they are pulled |
-| `>stats` | engine and fleet status |
+| `staff help` | the full staff page |
+| `create @user` | deploy (pick the OS **and the node**) |
+| `reinstall @user` | wipe and rebuild with a new password |
+| `delete vps @user\|all` | delete machines (asks to confirm) |
+| `stop [@user]` | power off, disk kept |
+| `vpslist` / `nodes` / `stats` / `images` | fleet, nodes, engine, images |
+| `renew @user <y\|n>` | auto-renew on/off |
+| `staff qemu [@user]` | scan for QEMU now and freeze on a hit |
+| `staff add/remove/list` | staff access (owner only) |
 
-Owner: `>admin add|remove|list`.
+Panel buttons: **NEW TERMINAL · STATS · SESSIONS · SUSPEND/RESUME · RESTART · REFRESH**.
+A suspended machine disables terminal and statistics buttons and says
+`VPS SUSPENDED` - the panel never offers a shell it cannot deliver.
 
-**Panel buttons:** `SSH` · `SSHX` · `SUSPEND` · `RESUME` · `RESTART` · `REFRESH`.
+## Terminals
 
-## What a machine looks like
+`sshx` never kills the previous session. Each run starts its own process with
+its own log inside the guest and stores the link with the session id, so a
+machine can hold as many terminals as you open. `SSHX_MAX_SESSIONS=0` (default)
+means no limit; set a number to keep only the newest N.
+
+## Guards
+
+**Exit detector** - Docker restarts an `unless-stopped` container after an
+in-guest shutdown, which bumps `RestartCount`. A jump in that counter, a
+crash, or a container stopped outside the panel is treated as an exit: the
+machine is paused and marked suspended, its owner is DM'd and the alert
+channel is told.
+
+**QEMU guard** - every `QEMU_INTERVAL` seconds each running machine is checked
+for `qemu-system-*` binaries, the `qemu-system` / `qemu-utils` packages and
+running QEMU processes. A hit freezes the machine immediately (`docker pause`)
+and staff can inspect it. Only QEMU is watched.
+
+## Nodes
+
+A node is a Docker endpoint. `main` is the local socket; add more for extra
+hosts and pick one in the create wizard:
 
 ```
-docker run -d --name MIRACLE482913 --restart unless-stopped \
-  --device /dev/kvm -p 22005:2222 -v MIRACLE482913_data:/vm \
-  -e RAM=131072 -e CPU=4 -e DISK=150 -e ROOT_PASS=<random> \
-  -e BRAND_NAME=Debian -e BRAND_VERSION=13 hopingboyz/debian13vm
+NODES=main,edge
+NODE_EDGE_DOCKER_HOST=ssh://root@10.0.0.5
+NODE_EDGE_CONNECT_HOST=10.0.0.5
+NODE_EDGE_LABEL=Edge 1
 ```
 
-The name is random (`MIRACLE` + six digits) and never contains a Discord
-username. The guest hostname is set to the same value, so the prompt reads:
+## Images
 
-```
-root@MIRACLE482913:~#
-```
+Each OS has an ordered list of candidate tags. If a tag has moved, the bot
+pulls and boots the next candidate and records which one worked. Override the
+first candidate with `IMAGE_DEBIAN13=...`, `IMAGE_DEBIAN12=...`,
+`IMAGE_UBUNTU2204=...`, `IMAGE_UBUNTU2404=...`.
 
-Because the guest is a real VM, `free -h`, `df -h`, `nproc` and `neofetch`
-report **that machine's** 128 GB / 4 cores / 150 GB, never the host's.
-
-## sshx (browser terminal)
-
-After a machine boots, the bot logs into the guest over SSH, sets the hostname
-and installs `sshx` inside it. Press **SSHX** (or run `>sshx`) and the bot
-starts a session and DMs the link — a full root shell in the browser, no SSH
-client needed. The link only ever leaves the bot by DM, and pressing SSHX again
-replaces the session with a fresh link.
-
-## Exit detector
-
-Docker's `unless-stopped` policy restarts a container after an in-guest
-shutdown, and that bumps the container's restart counter. The watchdog polls
-every `WATCH_INTERVAL` seconds; when the counter jumps, or the container is
-paused outside the panel, the machine is:
-
-1. **frozen** (`docker pause`) so nothing else can touch it,
-2. marked **suspended** with the reason,
-3. reported to the owner by DM (and to `ALERT_CHANNEL_ID` if set).
-
-`RESUME` continues exactly where it stopped. Turn it off with
-`SUSPEND_ON_EXIT=false`.
-
-## Operating systems
-
-| OS | Image | Override |
-| --- | --- | --- |
-| Ubuntu 22.04 LTS | `hopingboyz/ubuntu22.04` | `IMAGE_UBUNTU2204` |
-| Ubuntu 24.04 LTS | `hopingboyz/ubuntu` | `IMAGE_UBUNTU2404` |
-| Debian 12 | `hopingboyz/debain12` | `IMAGE_DEBIAN12` |
-| Debian 13 | `hopingboyz/debian13vm` | `IMAGE_DEBIAN13` |
-
-Images are pulled on first use. `>images` shows what is configured and what is
-already on disk. If a tag publishes a different release, point the matching
-`IMAGE_...` variable at the tag you want — no code change needed.
+Both `2222` and `22` are published for every machine, and the bot keeps
+whichever port sshd really answers on.
 
 ## Files
 
 ```
 bot.py                  the bot, its error handling and startup checks
-core/config.py          every setting, read from .env
-core/distros.py         the four images
-core/docker_manager.py  containers, ports, guest SSH, sshx, suspend
-core/provisioning.py    boot wait, hostname, sshx install
-core/store.py           JSON records (disk 600) for machines and staff
-core/ui.py              embeds and the panel
-cogs/vps.py             create wizard, credentials, sshx, power, repair
-cogs/tasks.py           exit detector and renewals
-cogs/admin.py           fleet, engine, images, delete, renew
+core/config.py          every setting, read from .env (nodes, spec, guards)
+core/distros.py         the four OSes and their candidate images
+core/emoji.py           the only emoji the bot is allowed to use
+core/docker_manager.py  containers, nodes, ports, guest SSH, sessions, stats
+core/provisioning.py    boot wait, image fallback, hostname, sshx install
+core/store.py           JSON records (disk 600) for machines, sessions, staff
+core/ui.py              embeds, the panel, the deployment animation
+cogs/vps.py             create wizard, deploy, terminals, stats, power
+cogs/tasks.py           exit detector, QEMU guard, renewals
+cogs/admin.py           staff help, nodes, delete, renew, fleet, images
+cogs/general.py         help, ping, uptime
 scripts/install.sh      interactive installer + systemd service
-scripts/fix.sh          diagnostics
+scripts/setup-env.sh    asks for every .env value and writes it
+scripts/fix.sh          diagnostics (also --pause / --unpause / --stats)
 scripts/update.sh       dependency refresh + restart
 scripts/token-fix.sh    token rotation
 ```
@@ -152,17 +143,9 @@ scripts/token-fix.sh    token rotation
 | Symptom | Fix |
 | --- | --- |
 | `/dev/kvm is missing` | enable virtualisation (or nested KVM) on the host |
-| `Could not pull <image>` | check the tag, then set `IMAGE_<OS>` in `.env` |
+| `No image for this OS would boot` | try another OS, or set `IMAGE_<OS>` to a working tag |
 | `Deployment failed` | `./scripts/fix.sh --logs <container>` |
-| Machine online but no SSH | wait ~1 minute, then `>repair @user` |
-| `sshx did not publish a link` | guest cannot reach sshx.io — `>repair @user`, then retry |
-| `SSH refused the root password` | `>reinstall @user` (rebuilds with a new random password) |
-| DM never arrives | the member must allow DMs from your server |
-
-## Security notes
-
-- Root passwords are random for every machine and only ever sent by DM.
-- Only the SSH port is published; VNC is never exposed.
-- `.env` and `data/data.json` contain secrets — keep them out of git and
-  never publish them.
-- Members can only act on their own machine; staff can act on any.
+| Terminal button disabled | the machine is suspended or not running - press RESUME |
+| `sshx did not publish a link` | guest cannot reach sshx.io - `repair`, then retry |
+| Machine keeps suspending | `vpslist` shows the reason; check for QEMU inside the guest |
+| `SSH refused the root password` | `reinstall @user` (rebuilds with a new random password) |

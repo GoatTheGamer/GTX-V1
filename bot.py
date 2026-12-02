@@ -16,6 +16,7 @@ import sys
 import discord
 from discord.ext import commands
 
+from core import emoji
 from core.config import Settings
 from core.docker_manager import DockerManager, VPSRuntimeError
 from core.store import Store, VPS
@@ -49,6 +50,7 @@ class MiracleVM(commands.Bot):
 
     # ------------------------------------------------------------- lifecycle
     async def setup_hook(self) -> None:
+        emoji.check()
         await self.store.load()
         self.engine_version = await self.docker.version()
         log.info("Docker engine: %s", self.engine_version)
@@ -64,7 +66,9 @@ class MiracleVM(commands.Bot):
         restored = 0
         for vps in self.store.all():
             try:
-                self.add_view(ManageView(self, vps.name))
+                view = ManageView(self, vps.name)
+                view.apply_state(None, suspended=vps.is_suspended)
+                self.add_view(view)
                 restored += 1
             except ValueError:
                 log.warning("Could not restore the panel for %s", vps.name)
@@ -95,6 +99,22 @@ class MiracleVM(commands.Bot):
 
     def can_manage(self, user: discord.abc.User, vps: VPS) -> bool:
         return user.id == vps.owner_id or self.is_staff(user)
+
+    async def limit_sessions(self, vps: VPS) -> int:
+        """Trim the oldest terminal when SSHX_MAX_SESSIONS is set.  0 = no limit."""
+        limit = self.settings.sshx_max_sessions
+        sessions = sorted(vps.sessions, key=lambda item: item.started_at)
+        if not limit or len(sessions) <= limit:
+            return 0
+        doomed = sessions[: len(sessions) - limit]
+        for session in doomed:
+            try:
+                await self.docker.stop_session(vps, session.pid)
+            except VPSRuntimeError:
+                log.debug("Could not stop session %s", session.id, exc_info=True)
+        keep = [session for session in sessions if session not in doomed]
+        await self.store.drop_sessions(vps.name, keep=keep)
+        return len(doomed)
 
     def schedule_recovery(self, name: str) -> None:
         """After a boot/resume, restore hostname + sshx once SSH is up."""

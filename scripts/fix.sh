@@ -2,10 +2,12 @@
 # Troubleshooting helper.
 #   ./scripts/fix.sh --list                 every machine container
 #   ./scripts/fix.sh --logs <name>          last lines of a machine's container
-#   ./scripts/fix.sh --shell <name>         shell inside the guest over SSH
+#   ./scripts/fix.sh --stats <name>         live container resource usage
 #   ./scripts/fix.sh --stop <name>          stop a machine container
-#   ./scripts/fix.sh --diagnose             docker, KVM, images, service
-#   ./scripts/fix.sh --pull                 pull every OS image
+#   ./scripts/fix.sh --pause <name>         freeze it (docker pause)
+#   ./scripts/fix.sh --unpause <name>       thaw it (docker unpause)
+#   ./scripts/fix.sh --diagnose             docker, KVM, images, service, fleet
+#   ./scripts/fix.sh --pull                 pull every candidate OS image
 #   ./scripts/fix.sh --restart              restart the bot service
 
 set -eu
@@ -20,10 +22,16 @@ need_docker() { command -v docker >/dev/null 2>&1 || die "Docker is not installe
 
 images() {
     printf '%s\n' \
-        "hopingboyz/ubuntu22.04" \
-        "hopingboyz/ubuntu" \
+        "hopingboyz/debian13vm" \
         "hopingboyz/debain12" \
-        "hopingboyz/debian13vm"
+        "hopingboyz/debian12vm" \
+        "hopingboyz/debian12" \
+        "hopingboyz/ubuntu22.04" \
+        "hopingboyz/ubuntuvm22.04" \
+        "hopingboyz/ubuntu" \
+        "hopingboyz/ubuntu24.04" \
+        "hopingboyz/ubuntuvm24.04" \
+        "hopingboyz/ubuntuvm"
 }
 
 case "${1:-}" in
@@ -37,18 +45,25 @@ case "${1:-}" in
         [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --logs <container>"
         docker logs --tail 60 "$2"
         ;;
-    --shell)
+    --stats)
         need_docker
-        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --shell <container>"
-        port=$(docker port "$2" 2222/tcp 2>/dev/null | head -n1 | sed 's/.*://')
-        [ -n "$port" ] || die "No published SSH port on $2"
-        printf 'Connecting to the guest on 127.0.0.1:%s (root)\n' "$port"
-        exec ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -p "$port" root@127.0.0.1
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --stats <container>"
+        docker stats --no-stream "$2"
         ;;
     --stop)
         need_docker
         [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --stop <container>"
         docker stop -t 20 "$2"
+        ;;
+    --pause)
+        need_docker
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --pause <container>"
+        docker pause "$2"
+        ;;
+    --unpause)
+        need_docker
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --unpause <container>"
+        docker unpause "$2"
         ;;
     --diagnose)
         say "Bot service"
@@ -62,7 +77,7 @@ case "${1:-}" in
         fi
         say "KVM"
         if [ -e /dev/kvm ]; then printf '/dev/kvm present\n'; else printf '/dev/kvm MISSING\n'; fi
-        say "Images"
+        say "Images (first pulled candidate wins)"
         if command -v docker >/dev/null 2>&1; then
             for image in $(images); do
                 if docker image inspect "$image" >/dev/null 2>&1; then
@@ -75,6 +90,12 @@ case "${1:-}" in
         say "Fleet"
         if command -v docker >/dev/null 2>&1; then
             docker ps -a --filter "label=miracle.managed=1" --format '  {{.Names}}  {{.Status}}'
+        fi
+        say ".env (secrets hidden)"
+        if [ -f "$APP_DIR/.env" ]; then
+            sed 's/^DISCORD_TOKEN=.*/DISCORD_TOKEN=<hidden>/' "$APP_DIR/.env" | grep -v '^#' | grep -v '^$'
+        else
+            printf 'no .env yet - run sudo ./scripts/install.sh\n'
         fi
         say "Bot logs"
         journalctl -u "$SERVICE" -n 20 --no-pager || true
@@ -91,6 +112,6 @@ case "${1:-}" in
         journalctl -u "$SERVICE" -n 20 --no-pager || true
         ;;
     *)
-        sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//'
         ;;
 esac

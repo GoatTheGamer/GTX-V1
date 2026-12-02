@@ -1,15 +1,17 @@
-"""Background work: the exit detector (watchdog) and renewals.
+"""Background work: the exit detector, the QEMU guard and renewals.
 
-The protection the panel promises: if a machine stops while the bot believes it
-should be running — somebody typed `poweroff` inside the guest, the guest
-crashed, the container was killed — the machine is **frozen** and marked
-suspended instead of being left dead, and everybody involved is told.  One
-button (`RESUME`) brings it back.
+Two protections, both ending in the same place - a frozen machine:
+
+* **exit detector** - if a machine that should be running stops (somebody typed
+  `poweroff`, the guest crashed, the container was killed), it is paused and
+  marked suspended instead of being left dead.
+* **QEMU guard** - if QEMU is installed or running *inside* the guest (a nested
+  hypervisor would eat the machine's own CPU and RAM), the machine is paused
+  and staff are told.  Only QEMU is watched.
 
 Detection is precise: Docker restarts an `unless-stopped` container after an
-in-guest shutdown, which bumps the container's `RestartCount`.  A jump in that
-counter is an exit attempt, and the bot pauses the container immediately so
-nothing else can happen to it.
+in-guest shutdown, which bumps `RestartCount`.  A jump in that counter is an
+exit attempt.
 """
 
 from __future__ import annotations
@@ -23,12 +25,11 @@ from discord.ext import commands, tasks
 
 from core.docker_manager import VPSRuntimeError
 from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
-from core.ui import error_embed, info_embed, suspended_embed
+from core.ui import error_embed, info_embed, qemu_suspended_embed, suspended_embed
 from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle.tasks")
 
-# Why a machine that should be running is not running any more.
 EXIT_REASONS = {
     "shutdown": "the guest was powered off from inside (shutdown, halt or poweroff)",
     "crashed": "the machine crashed or restarted itself",
@@ -36,22 +37,27 @@ EXIT_REASONS = {
     "suspended": "the machine was paused outside the panel",
 }
 
-# A machine that was just deployed needs a moment before it counts as "down".
+# A freshly deployed machine needs a moment before being "down" counts.
 GRACE_SECONDS = 240
 
 
 class Protection(commands.Cog):
-    """Keeps expiry dates honest and watches every machine for exit attempts."""
+    """Keeps expiry dates honest, watches for exits and for QEMU."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._notified: set[tuple[str, str]] = set()
+        self._qemu_seen_at: dict[str, float] = {}
         self.watch_loop.start()
         self.renew_loop.start()
+        if self.bot.settings.qemu_guard:
+            self.qemu_loop.start()
 
     def cog_unload(self) -> None:
         self.watch_loop.cancel()
         self.renew_loop.cancel()
+        if self.qemu_loop.is_running():
+            self.qemu_loop.cancel()
 
     # ------------------------------------------------------------ exit watch
     @tasks.loop(seconds=20)
@@ -96,7 +102,9 @@ class Protection(commands.Cog):
 
             reason = EXIT_REASONS.get(state.runstate)
             if state.status == "running" and state.restarts > vps.restarts_seen:
-                reason = "the guest tried to power off, was restarted by Docker and has been frozen"
+                reason = (
+                    "the guest tried to power off, was restarted by Docker and has been frozen"
+                )
             if reason is None:
                 continue
             await self._suspend(vps, reason, restarts=state.restarts)
@@ -115,25 +123,65 @@ class Protection(commands.Cog):
             restarts_seen=max(restarts, vps.restarts_seen),
             last_state="suspended",
         )
-        log.warning("Exit detected on %s (%s) — suspended", vps.name, reason)
-        await self._alert(vps, reason)
+        log.warning("Exit detected on %s (%s) - suspended", vps.name, reason)
+        await self._alert(vps, suspended_embed(vps, reason), "exit detector triggered")
 
-    async def _alert(self, vps: VPS, reason: str) -> None:
-        embed = suspended_embed(vps, reason)
+    # ------------------------------------------------------------- qemu guard
+    @tasks.loop(seconds=90)
+    async def qemu_loop(self) -> None:
+        await self._qemu_tick()
+
+    @qemu_loop.before_loop
+    async def _wait_qemu(self) -> None:
+        while not self.bot.is_ready():
+            await asyncio.sleep(5)
+        self.qemu_loop.change_interval(seconds=self.bot.settings.qemu_interval)
+
+    @qemu_loop.error
+    async def _qemu_error(self, error: Exception) -> None:
+        log.error("QEMU guard crashed: %s", error, exc_info=error)
+
+    async def _qemu_tick(self) -> None:
+        for vps in self.bot.store.all():
+            if vps.state != STATE_RUNNING or vps.is_suspended:
+                continue
+            state = await self.bot.docker.probe(vps)
+            if state.status != "running":
+                continue
+            found = await self.bot.docker.qemu_check(vps)
+            if not found:
+                continue
+            await self._qemu_found(vps, found)
+
+    async def _qemu_found(self, vps: VPS, found: str) -> None:
+        await self.bot.store.update(
+            vps.name,
+            qemu_flagged_at=iso(utcnow()),
+            state=STATE_SUSPENDED,
+            suspend_reason=f"qemu detected inside the guest ({found})",
+            suspended_at=iso(utcnow()),
+            last_state="suspended",
+        )
+        try:
+            await self.bot.docker.suspend(vps)
+        except VPSRuntimeError:
+            log.warning("Could not freeze %s after the qemu guard fired", vps.name, exc_info=True)
+        log.warning("QEMU (%s) found inside %s - suspended", found, vps.name)
+        await self._alert(vps, qemu_suspended_embed(vps, found), "qemu guard triggered")
+
+    async def _alert(self, vps: VPS, embed: discord.Embed, headline: str) -> None:
         try:
             owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
             await owner.send(embed=embed)
         except (discord.HTTPException, AttributeError):
-            log.info("Could not notify owner %s about the suspension of %s", vps.owner_id, vps.name)
+            log.info("Could not notify owner %s about %s", vps.owner_id, vps.name)
 
         channel_id = self.bot.settings.alert_channel
         if channel_id:
             channel = self.bot.get_channel(channel_id)
             if channel is not None:
                 try:
-                    await channel.send(
-                        content=f"<@{vps.owner_id}> — exit detector triggered", embed=embed
-                    )
+                    await channel.send(content=f"<@{vps.owner_id}> - {headline}", embed=embed)
                 except discord.HTTPException:
                     pass
 

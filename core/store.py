@@ -1,4 +1,4 @@
-"""Tiny JSON store for VM records and the admin list.
+"""Tiny JSON store for VM records and the staff list.
 
 The bot is a single process, so an in-memory dict guarded by an asyncio lock
 plus an atomic JSON file is plenty (and survives restarts).  Secrets stay in
@@ -11,7 +11,7 @@ import asyncio
 import json
 import logging
 import os
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +20,40 @@ from core.utils import parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 
 STATE_RUNNING = "running"
 STATE_SUSPENDED = "suspended"
 STATE_OFF = "off"
 STATE_INSTALLING = "installing"
+
+
+@dataclass
+class Session:
+    """One live sshx terminal inside a machine.
+
+    Machines accept as many as you start - the old code killed the previous
+    session on every press, which is why only one ever worked.
+    """
+
+    id: str
+    url: str
+    started_at: str = ""
+    opened_by: int = 0
+    pid: int = 0
+
+    def started_dt(self):
+        return parse_dt(self.started_at)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "Session":
+        return cls(
+            id=str(data.get("id") or ""),
+            url=str(data.get("url") or ""),
+            started_at=str(data.get("started_at") or ""),
+            opened_by=int(data.get("opened_by") or 0),
+            pid=int(data.get("pid") or 0),
+        )
 
 
 @dataclass
@@ -40,6 +68,7 @@ class VPS:
     renew: bool
     root_pass: str
     ssh_port: int = 0
+    alt_port: int = 0  # second published port, for images whose sshd is on 22
     distro: str = DEFAULT_DISTRO
     node: str = "main"
     container: str = ""
@@ -54,9 +83,11 @@ class VPS:
     suspend_reason: str = ""
     exit_events: int = 0
     restarts_seen: int = 0
-    sshx_url: str | None = None
-    sshx_url_at: str | None = None
     sshx_installed: bool = False
+    sessions: list[Session] = field(default_factory=list)
+    guest_os: str = ""
+    qemu_flagged_at: str | None = None
+    runner_up: str = ""  # next image to try when the current one will not boot
 
     # ------------------------------------------------------------ timestamps
     def created_dt(self):
@@ -67,9 +98,6 @@ class VPS:
 
     def suspended_dt(self):
         return parse_dt(self.suspended_at)
-
-    def sshx_dt(self):
-        return parse_dt(self.sshx_url_at)
 
     def is_expired(self) -> bool:
         expires = self.expires_dt()
@@ -83,19 +111,44 @@ class VPS:
     def prompt(self) -> str:
         return f"root@{self.hostname or self.name.lower()}:~#"
 
+    @property
+    def live_sessions(self) -> list[Session]:
+        return [session for session in self.sessions if session.url]
+
     def to_dict(self) -> dict[str, Any]:
-        return {field: getattr(self, field) for field in self.__dataclass_fields__}
+        data = {key: getattr(self, key) for key in self.__dataclass_fields__}
+        data["sessions"] = [asdict(session) for session in self.sessions]
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "VPS":
         known = set(cls.__dataclass_fields__)
-        payload = {key: value for key, value in data.items() if key in known}
+        payload = {key: value for key, value in data.items() if key in known and key != "sessions"}
         payload.setdefault("state", STATE_RUNNING)
         if not payload.get("state"):
             payload["state"] = STATE_RUNNING
         payload.setdefault("root_pass", "")
         if not payload.get("container"):
             payload["container"] = payload.get("name", "")
+
+        sessions: list[Session] = []
+        for raw in data.get("sessions") or []:
+            try:
+                sessions.append(Session.from_dict(raw))
+            except (TypeError, ValueError):
+                log.warning("Skipping malformed sshx session on %s", payload.get("name"))
+        # Older records kept a single link - keep it as the first session.
+        legacy = data.get("sshx_url")
+        if legacy and not any(session.url == legacy for session in sessions):
+            sessions.insert(
+                0,
+                Session(
+                    id="legacy",
+                    url=str(legacy),
+                    started_at=str(data.get("sshx_url_at") or ""),
+                ),
+            )
+        payload["sessions"] = sessions
         return cls(**payload)
 
 
@@ -168,7 +221,15 @@ class Store:
         return next((vps for vps in self._vps.values() if vps.container == container), None)
 
     def used_ports(self) -> set[int]:
-        return {vps.ssh_port for vps in self._vps.values() if vps.ssh_port}
+        return {
+            port
+            for vps in self._vps.values()
+            for port in (vps.ssh_port, vps.alt_port)
+            if port
+        }
+
+    def on_node(self, node: str) -> list[VPS]:
+        return [vps for vps in self._vps.values() if (vps.node or "main") == node]
 
     def is_admin(self, user_id: int) -> bool:
         return int(user_id) in self._admins
@@ -206,6 +267,24 @@ class Store:
             await self._write_locked()
             return vps
 
+    async def add_session(self, name: str, session: Session) -> VPS | None:
+        async with self._lock:
+            vps = self._vps.get(name)
+            if vps is None:
+                return None
+            vps.sessions = [item for item in vps.sessions if item.id != session.id] + [session]
+            await self._write_locked()
+            return vps
+
+    async def drop_sessions(self, name: str, keep: list[Session] | None = None) -> VPS | None:
+        async with self._lock:
+            vps = self._vps.get(name)
+            if vps is None:
+                return None
+            vps.sessions = keep or []
+            await self._write_locked()
+            return vps
+
     async def add_admin(self, user_id: int) -> bool:
         async with self._lock:
             if int(user_id) in self._admins:
@@ -221,3 +300,15 @@ class Store:
             self._admins.discard(int(user_id))
             await self._write_locked()
             return True
+
+
+__all__ = [
+    "SCHEMA_VERSION",
+    "STATE_INSTALLING",
+    "STATE_OFF",
+    "STATE_RUNNING",
+    "STATE_SUSPENDED",
+    "Session",
+    "Store",
+    "VPS",
+]
