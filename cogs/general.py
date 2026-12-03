@@ -56,27 +56,30 @@ class General(commands.Cog):
                 "Premium KVM machines, controlled from Discord.\n"
                 f"{RULE}\n"
                 f"Prefix `{prefix}` · `<>` required · `[]` optional\n"
-                f"**Every machine:** {settings.spec_line}\n"
+                f"**Default machine:** {settings.spec_line} · change it with `spec`\n"
                 "-# Access is an sshx browser terminal - no SSH, no VNC.\n"
                 "-# Credentials and links are only ever sent by DM."
             ),
             color=COLOR_BRAND,
         )
         embed.add_field(
-            name=f"{icon('laptop')} Your machine",
+            name=f"{icon('laptop')} Your machines",
             value=(
-                f"`{prefix}manage [@user]` - control panel with buttons\n"
-                f"`{prefix}myvps` - quick status\n"
-                f"`{prefix}info [@user]` - full details\n"
-                f"`{prefix}sshx [@user]` - open a NEW browser terminal (unlimited)\n"
-                f"`{prefix}sessions [@user]` - every terminal currently open\n"
+                f"`{prefix}vps` - every machine you own (no limit)\n"
+                f"`{prefix}manage [@user|name]` - control panel with buttons\n"
+                f"`{prefix}myvps` - pick a machine and open its panel\n"
+                f"`{prefix}info [@user|name]` - full details\n"
+                f"`{prefix}spec [ram] [core] [disk]` - resize it, disk kept\n"
+                f"`{prefix}password` - your root password, by DM only\n"
+                f"`{prefix}sshx [@user|name]` - open a NEW terminal (unlimited)\n"
+                f"`{prefix}sessions [@user|name]` - every terminal open\n"
                 f"`{prefix}endsession <id>` - close one terminal\n"
                 f"`{prefix}endall` - close all of them\n"
-                f"`{prefix}usage [@user]` - live CPU, RAM and disk\n"
-                f"`{prefix}suspend [@user]` - freeze it in place (memory kept)\n"
-                f"`{prefix}resume [@user]` - continue a suspended machine\n"
-                f"`{prefix}restart [@user]` - reboot it\n"
-                f"`{prefix}repair [@user]` - bring it back and reinstall sshx"
+                f"`{prefix}usage [@user|name]` - live CPU, RAM and disk\n"
+                f"`{prefix}suspend [@user|name]` - freeze it in place (memory kept)\n"
+                f"`{prefix}resume [@user|name]` - continue a suspended machine\n"
+                f"`{prefix}restart [@user|name]` - reboot it\n"
+                f"`{prefix}repair [@user|name]` - bring it back and reinstall sshx"
             ),
             inline=False,
         )
@@ -84,9 +87,10 @@ class General(commands.Cog):
             name=f"{icon('crown')} Staff",
             value=(
                 f"`{prefix}staff help` - the full staff page\n"
-                f"`{prefix}create @user` - deploy (pick the OS and the node)\n"
+                f"`{prefix}create @user [ram] [cpu] [disk]` - deploy (pick OS + node)\n"
+                f"`{prefix}spec @user [ram] [cpu] [disk]` - resize someone's machine\n"
                 f"`{prefix}reinstall @user` - wipe and rebuild\n"
-                f"`{prefix}delete vps @user|all` - delete machines\n"
+                f"`{prefix}delete vps @user|name|all` - delete machines\n"
                 f"`{prefix}vpslist` - the whole fleet\n"
                 f"`{prefix}nodes` - nodes and their Docker version"
             ),
@@ -98,7 +102,8 @@ class General(commands.Cog):
                 f"{icon('shield')} **exit detector** - powering off from inside, a crash or a kill "
                 "freezes the machine instead of losing it.\n"
                 f"{icon('shield')} **qemu guard** - installing or running QEMU inside a machine "
-                "suspends it immediately."
+                "suspends it. It stays quiet for two minutes after every boot so "
+                "deployment itself is never mistaken for a nested hypervisor."
             ),
             inline=False,
         )

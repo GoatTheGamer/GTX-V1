@@ -26,7 +26,7 @@ from discord.ext import commands, tasks
 from core.docker_manager import VPSRuntimeError
 from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
 from core.ui import error_embed, info_embed, qemu_suspended_embed, suspended_embed
-from core.utils import iso, utcnow
+from core.utils import iso, parse_dt, utcnow
 
 log = logging.getLogger("miracle.tasks")
 
@@ -48,14 +48,17 @@ class Protection(commands.Cog):
         self.bot = bot
         self._notified: set[tuple[str, str]] = set()
         self._qemu_seen_at: dict[str, float] = {}
+        self._sshx_attempts: dict[str, float] = {}
         self.watch_loop.start()
         self.renew_loop.start()
+        self.sshx_loop.start()
         if self.bot.settings.qemu_guard:
             self.qemu_loop.start()
 
     def cog_unload(self) -> None:
         self.watch_loop.cancel()
         self.renew_loop.cancel()
+        self.sshx_loop.cancel()
         if self.qemu_loop.is_running():
             self.qemu_loop.cancel()
 
@@ -141,9 +144,27 @@ class Protection(commands.Cog):
     async def _qemu_error(self, error: Exception) -> None:
         log.error("QEMU guard crashed: %s", error, exc_info=error)
 
+    def _guard_sleeping(self, vps: VPS, now) -> bool:
+        """True while a machine is still inside its post-boot quiet window.
+
+        This is the fix for "it gets suspended while it is being deployed":
+        the deployment itself is QEMU running in the container, so the guard
+        must not look at a machine until `QEMU_GRACE` seconds after it booted
+        (or after it was resumed / resized).
+        """
+        until = parse_dt(vps.qemu_skip_until)
+        if until is None:
+            created = vps.created_dt()
+            if created is not None:
+                until = created + timedelta(seconds=self.bot.settings.qemu_grace)
+        return bool(until and now < until)
+
     async def _qemu_tick(self) -> None:
+        now = utcnow()
         for vps in self.bot.store.all():
             if vps.state != STATE_RUNNING or vps.is_suspended:
+                continue
+            if self._guard_sleeping(vps, now):
                 continue
             state = await self.bot.docker.probe(vps)
             if state.status != "running":
@@ -184,6 +205,54 @@ class Protection(commands.Cog):
                     await channel.send(content=f"<@{vps.owner_id}> - {headline}", embed=embed)
                 except discord.HTTPException:
                     pass
+
+    # ------------------------------------------------------ sshx retry loop
+    @tasks.loop(minutes=5)
+    async def sshx_loop(self) -> None:
+        await self._sshx_tick()
+
+    @sshx_loop.before_loop
+    async def _wait_sshx(self) -> None:
+        while not self.bot.is_ready():
+            await asyncio.sleep(5)
+
+    @sshx_loop.error
+    async def _sshx_error(self, error: Exception) -> None:
+        log.error("sshx retry loop crashed: %s", error, exc_info=error)
+
+    async def _sshx_tick(self) -> None:
+        """Install sshx on machines whose boot-time install did not happen.
+
+        A fresh guest sometimes has no network (or no curl) in the first
+        seconds, so the boot-time install fails silently.  Retrying here - and
+        again the moment a terminal is opened - is why sshx is always there.
+        """
+        if not self.bot.settings.sshx_auto_install:
+            return
+        now = utcnow()
+        for vps in self.bot.store.all():
+            if vps.state != STATE_RUNNING or vps.is_suspended or vps.sshx_installed:
+                continue
+            created = vps.created_dt()
+            if created is not None and (now - created).total_seconds() < 60:
+                continue
+            last = self._sshx_attempts.get(vps.name)
+            if last and now.timestamp() - last < 600:
+                continue
+            self._sshx_attempts[vps.name] = now.timestamp()
+            state = await self.bot.docker.probe(vps)
+            if state.status != "running":
+                continue
+            try:
+                ok, detail = await self.bot.docker.ensure_sshx(vps)
+            except Exception:  # noqa: BLE001 - never let the loop die
+                log.warning("sshx retry crashed on %s", vps.name, exc_info=True)
+                continue
+            if ok:
+                await self.bot.store.update(vps.name, sshx_installed=True)
+                log.info("sshx installed on %s by the retry loop", vps.name)
+            else:
+                log.info("sshx still missing on %s: %s", vps.name, (detail or '')[:200])
 
     # ------------------------------------------------------------- renewals
     @tasks.loop(minutes=30)

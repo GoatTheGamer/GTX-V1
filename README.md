@@ -8,7 +8,9 @@ Access is an **sshx browser terminal**, started inside the guest. There is no
 SSH command, no published SSH-only workflow and no VNC port anywhere.
 
 ```
-Standard machine   6 GB RAM · 4 vCPU · 150 GB disk
+Default machine    6 GB RAM · 4 vCPU · 150 GB disk
+Resize             >spec 8 6 200      (disk kept)
+Machines           unlimited per member (MAX_VPS_PER_USER=0)
 Operating systems  Debian 13 · Debian 12 · Ubuntu 22.04 · Ubuntu 24.04
 Terminals          unlimited per machine, each one independent
 Guards             exit detector (freeze instead of shutdown) + QEMU guard
@@ -47,23 +49,30 @@ Members:
 
 | Command | What it does |
 | --- | --- |
-| `manage [@user]` | control panel with buttons and live stats |
-| `myvps` / `info [@user]` | quick status / full details |
-| `sshx [@user]` | open a **new** browser terminal (unlimited) |
-| `sessions [@user]` | every terminal currently open |
+| `vps` | every machine you own (there is no limit) |
+| `manage [@user\|name]` | control panel with buttons and live stats |
+| `myvps` / `info [@user\|name]` | pick a machine / full details |
+| `spec [ram] [core] [disk]` | resize it - the disk is kept |
+| `password` | your root password, sent by DM only |
+| `sshx [@user\|name]` | open a **new** browser terminal (unlimited) |
+| `sessions [@user\|name]` | every terminal currently open |
 | `endsession <id>` / `endall` | close one / all of them |
-| `usage [@user]` | live CPU, RAM, disk, load |
+| `usage [@user\|name]` | live CPU, RAM, disk, load |
 | `suspend` / `resume` | freeze with `docker pause` / continue |
-| `restart` / `repair` | reboot / bring back and reinstall sshx |
+| `restart` / `repair` | reboot / bring back and reinstall sshx (animated) |
+
+When you own several machines, commands without a name show a menu instead of
+guessing which one you meant.
 
 Staff:
 
 | Command | What it does |
 | --- | --- |
 | `staff help` | the full staff page |
-| `create @user` | deploy (pick the OS **and the node**) |
+| `create @user [ram] [cpu] [disk]` | deploy (pick the OS **and the node**) |
+| `spec @user [ram] [cpu] [disk]` | resize someone's machine |
 | `reinstall @user` | wipe and rebuild with a new password |
-| `delete vps @user\|all` | delete machines (asks to confirm) |
+| `delete vps @user\|name\|all` | delete machines (asks to confirm) |
 | `stop [@user]` | power off, disk kept |
 | `vpslist` / `nodes` / `stats` / `images` | fleet, nodes, engine, images |
 | `renew @user <y\|n>` | auto-renew on/off |
@@ -81,6 +90,12 @@ its own log inside the guest and stores the link with the session id, so a
 machine can hold as many terminals as you open. `SSHX_MAX_SESSIONS=0` (default)
 means no limit; set a number to keep only the newest N.
 
+sshx is installed inside the guest after every boot: the installer retries the
+package manager, then the official script, then downloads the release binary
+straight from GitHub. If a boot was too early for the network, a background
+retry installs it later, and opening a terminal installs it on the spot before
+starting the session.
+
 ## Guards
 
 **Exit detector** - Docker restarts an `unless-stopped` container after an
@@ -93,6 +108,12 @@ channel is told.
 for `qemu-system-*` binaries, the `qemu-system` / `qemu-utils` packages and
 running QEMU processes. A hit freezes the machine immediately (`docker pause`)
 and staff can inspect it. Only QEMU is watched.
+
+The guard never looks during a deployment: a machine is built by QEMU inside
+its own container, so checking it while it boots would flag the hypervisor that
+is creating it. Every boot, resize and resume starts a quiet window of
+`QEMU_GRACE` seconds (120 by default); only after that does the guard look
+inside the guest.
 
 ## Nodes
 
@@ -146,6 +167,6 @@ scripts/token-fix.sh    token rotation
 | `No image for this OS would boot` | try another OS, or set `IMAGE_<OS>` to a working tag |
 | `Deployment failed` | `./scripts/fix.sh --logs <container>` |
 | Terminal button disabled | the machine is suspended or not running - press RESUME |
-| `sshx did not publish a link` | guest cannot reach sshx.io - `repair`, then retry |
+| `sshx did not publish a link` | guest cannot reach sshx.io / github.com - `repair` shows the installer log |
 | Machine keeps suspending | `vpslist` shows the reason; check for QEMU inside the guest |
 | `SSH refused the root password` | `reinstall @user` (rebuilds with a new random password) |

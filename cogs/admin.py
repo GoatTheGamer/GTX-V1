@@ -45,8 +45,10 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
         name=f"{icon('rocket')} Machines",
         value=(
             f"`{prefix}create @user` - deploy the standard machine (pick OS + node)\n"
+            f"`{prefix}create @user <ram> <cpu> <disk>` - deploy with a custom size\n"
+            f"`{prefix}spec @user <ram> <cpu> <disk>` - resize an existing machine\n"
             f"`{prefix}reinstall @user` - wipe it and rebuild with a new password\n"
-            f"`{prefix}delete vps @user|all` - delete one machine or everything\n"
+            f"`{prefix}delete vps @user|name|all` - delete machines\n"
             f"`{prefix}stop [@user]` - power off, disk kept\n"
             f"`{prefix}vpslist` - every machine with live state\n"
             f"`{prefix}logs [@user]` - last container output"
@@ -87,7 +89,10 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
     )
     embed.add_field(
         name="Standard specification",
-        value=f"**{settings.spec_line}** for every machine · no SSH, no VNC, sshx only",
+        value=(
+            f"**{settings.spec_line}** unless a size is given · no SSH, no VNC, sshx only\n"
+            "-# members can own any number of machines · `spec` resizes without losing the disk"
+        ),
         inline=False,
     )
     return embed
@@ -169,8 +174,9 @@ class Admin(commands.Cog):
     @is_staff()
     async def staff_qemu(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
         """Scan a guest for QEMU right now and freeze it if it is there."""
-        vps = self.bot.store.vps_for(member.id) if member else None
-        targets = [vps] if vps else self.bot.store.all()
+        targets = (
+            self.bot.store.vps_all_for(member.id) if member else self.bot.store.all()
+        )
         if not targets:
             await ctx.reply(
                 embed=info_embed("Nothing to scan", "No machines are deployed."), mention_author=False
@@ -208,50 +214,71 @@ class Admin(commands.Cog):
     @commands.guild_only()
     @is_staff()
     async def staff_suspend(self, ctx: commands.Context, member: discord.Member) -> None:
-        vps = self.bot.store.vps_for(member.id)
-        if vps is None:
+        owned = self.bot.store.vps_all_for(member.id)
+        if not owned:
             await ctx.reply(
                 embed=error_embed("No machine", f"{member.mention} doesn't own a machine."),
                 mention_author=False,
             )
             return
-        try:
-            await self.bot.docker.suspend(vps)
-        except VPSRuntimeError as exc:
-            await ctx.reply(embed=error_embed("Could not suspend", str(exc)), mention_author=False)
-            return
-        await self.bot.store.update(
-            vps.name,
-            state="suspended",
-            suspend_reason=f"suspended by staff ({ctx.author})",
-            suspended_at=iso(utcnow()),
-        )
+        done: list[str] = []
+        failed: list[str] = []
+        for vps in owned:
+            try:
+                await self.bot.docker.suspend(vps)
+            except VPSRuntimeError as exc:
+                failed.append(f"`{vps.name}`: {exc}")
+                continue
+            await self.bot.store.update(
+                vps.name,
+                state="suspended",
+                suspend_reason=f"suspended by staff ({ctx.author})",
+                suspended_at=iso(utcnow()),
+            )
+            done.append(vps.name)
+        lines = [f"{icon('suspended')} `{name}` frozen" for name in done]
+        lines += [f"{icon('error')} {line}" for line in failed]
         await ctx.reply(
-            embed=ok_embed("Machine suspended", f"`{vps.name}` is frozen."), mention_author=False
+            embed=ok_embed(
+                "Machines suspended" if done else "Could not suspend",
+                "\n".join(lines) or "Nothing changed.",
+            ),
+            mention_author=False,
         )
 
     @staff_group.command(name="resume")
     @commands.guild_only()
     @is_staff()
     async def staff_resume(self, ctx: commands.Context, member: discord.Member) -> None:
-        vps = self.bot.store.vps_for(member.id)
-        if vps is None:
+        owned = self.bot.store.vps_all_for(member.id)
+        if not owned:
             await ctx.reply(
                 embed=error_embed("No machine", f"{member.mention} doesn't own a machine."),
                 mention_author=False,
             )
             return
-        try:
-            await self.bot.docker.resume(vps)
-        except VPSRuntimeError as exc:
-            await ctx.reply(embed=error_embed("Could not resume", str(exc)), mention_author=False)
-            return
-        await self.bot.store.update(
-            vps.name, state="running", suspend_reason="", suspended_at=None
-        )
-        self.bot.schedule_recovery(vps.name)
+        done: list[str] = []
+        failed: list[str] = []
+        for vps in owned:
+            try:
+                await self.bot.docker.resume(vps)
+            except VPSRuntimeError as exc:
+                failed.append(f"`{vps.name}`: {exc}")
+                continue
+            await self.bot.store.update(
+                vps.name, state="running", suspend_reason="", suspended_at=None
+            )
+            self.bot.arm_guard(vps.name)
+            self.bot.schedule_recovery(vps.name)
+            done.append(vps.name)
+        lines = [f"{icon('running')} `{name}` running" for name in done]
+        lines += [f"{icon('error')} {line}" for line in failed]
         await ctx.reply(
-            embed=ok_embed("Machine resumed", f"`{vps.name}` is running again."), mention_author=False
+            embed=ok_embed(
+                "Machines resumed" if done else "Could not resume",
+                "\n".join(lines) or "Nothing changed.",
+            ),
+            mention_author=False,
         )
 
     async def _show_admins(self, ctx: commands.Context) -> None:
@@ -300,7 +327,8 @@ class Admin(commands.Cog):
             await ctx.reply(
                 embed=info_embed(
                     "Delete a machine",
-                    f"`{ctx.prefix}delete vps @user` - delete one member's machine\n"
+                    f"`{ctx.prefix}delete vps @user` - delete every machine that member owns\n"
+                    f"`{ctx.prefix}delete vps MIRACLE123456` - delete one machine by name\n"
                     f"`{ctx.prefix}delete vps all` - delete every machine (asks to confirm)",
                 ),
                 mention_author=False,
@@ -320,17 +348,24 @@ class Admin(commands.Cog):
             vps_list = self.bot.store.all()
             label = "**every machine**"
         else:
-            try:
-                member = await commands.MemberConverter().convert(ctx, target)
-            except commands.BadArgument:
-                await ctx.reply(
-                    embed=error_embed("Unknown target", "Use a member mention/ID, or `all`."),
-                    mention_author=False,
-                )
-                return
-            vps = self.bot.store.vps_for(member.id)
-            vps_list = [vps] if vps else []
-            label = f"{member.mention}'s machine"
+            named = self.bot.store.get(target)
+            if named is not None:
+                vps_list = [named]
+                label = f"`{named.name}`"
+            else:
+                try:
+                    member = await commands.MemberConverter().convert(ctx, target)
+                except commands.BadArgument:
+                    await ctx.reply(
+                        embed=error_embed(
+                            "Unknown target",
+                            "Use a machine name, a member mention/ID, or `all`.",
+                        ),
+                        mention_author=False,
+                    )
+                    return
+                vps_list = self.bot.store.vps_all_for(member.id)
+                label = f"{member.mention}'s **{len(vps_list)}** machine(s)"
 
         if not vps_list:
             await ctx.reply(
@@ -395,8 +430,8 @@ class Admin(commands.Cog):
     @commands.guild_only()
     @is_staff()
     async def renew(self, ctx: commands.Context, member: discord.Member, flag: str) -> None:
-        vps = self.bot.store.vps_for(member.id)
-        if vps is None:
+        owned = self.bot.store.vps_all_for(member.id)
+        if not owned:
             await ctx.reply(
                 embed=error_embed("No machine found", f"{member.mention} doesn't own a machine."),
                 mention_author=False,
@@ -408,15 +443,17 @@ class Admin(commands.Cog):
             raise commands.BadArgument("renew must be `y` (auto-renew on) or `n` (auto-renew off).")
 
         expires_at = utcnow() + timedelta(days=self.bot.settings.vps_ttl_days)
-        await self.bot.store.update(vps.name, renew=value, expires_at=iso(expires_at))
+        for vps in owned:
+            await self.bot.store.update(vps.name, renew=value, expires_at=iso(expires_at))
+        label = "**every machine they own**" if len(owned) > 1 else f"`{owned[0].name}`"
         embed = ok_embed(
             "Renewal updated",
-            f"`{vps.name}` now has auto-renew **{'enabled' if value else 'disabled'}**.\n"
+            f"{label} now has auto-renew **{'enabled' if value else 'disabled'}**.\n"
             f"Expiry reset to <t:{int(expires_at.timestamp())}:R>.",
         )
         await ctx.reply(embed=embed, mention_author=False)
         try:
-            owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
+            owner = self.bot.get_user(member.id) or await self.bot.fetch_user(member.id)
             await owner.send(embed=embed)
         except (discord.HTTPException, AttributeError):
             pass

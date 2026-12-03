@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import sys
+from datetime import timedelta
 
 import discord
 from discord.ext import commands
@@ -21,7 +22,7 @@ from core.config import Settings
 from core.docker_manager import DockerManager, VPSRuntimeError
 from core.store import Store, VPS
 from core.ui import ManageView, error_embed, set_brand_icon
-from core.utils import utcnow
+from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle")
 
@@ -83,6 +84,9 @@ class MiracleVM(commands.Bot):
         # guest still needs its hostname and sshx again.
         for vps in self.store.all():
             if vps.state == "running":
+                # Give every machine a quiet window so a boot in progress after
+                # a host restart is never mistaken for a nested hypervisor.
+                self.arm_guard(vps.name)
                 self.schedule_recovery(vps.name)
         try:
             await self.change_presence(
@@ -115,6 +119,28 @@ class MiracleVM(commands.Bot):
         keep = [session for session in sessions if session not in doomed]
         await self.store.drop_sessions(vps.name, keep=keep)
         return len(doomed)
+
+    def arm_guard(self, name: str) -> None:
+        """Keep the QEMU guard quiet for a moment after a machine boots.
+
+        A machine is *built* by QEMU inside its own container, so looking for
+        QEMU while it is still booting flags the hypervisor that is creating
+        it.  The guard only starts looking once this window has passed.
+        """
+        grace = self.settings.qemu_grace
+        until = iso(utcnow() + timedelta(seconds=grace))
+
+        async def _set() -> None:
+            await self.store.update(name, qemu_skip_until=until)
+
+        try:
+            task = asyncio.create_task(_set())
+            self._recovery.add(task)
+            task.add_done_callback(self._recovery.discard)
+        except RuntimeError:  # no running loop (tests)
+            vps = self.store.get(name)
+            if vps is not None:
+                vps.qemu_skip_until = until
 
     def schedule_recovery(self, name: str) -> None:
         """After a boot/resume, restore hostname + sshx once SSH is up."""

@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Callable
 import discord
 
 from core.docker_manager import VPSRuntimeError
-from core.store import STATE_OFF, STATE_RUNNING, VPS
+from core.store import STATE_INSTALLING, STATE_OFF, STATE_RUNNING, VPS
 from core.ui import vps_ready_embed
 
 if TYPE_CHECKING:  # pragma: no cover
@@ -37,6 +37,7 @@ class ProvisionResult:
     ssh_ready: bool = False
     hostname: bool = False
     sshx: bool = False
+    sshx_detail: str = ""
     guest_os: str = ""
     image: str = ""
     ports_tried: list[int] = field(default_factory=list)
@@ -138,8 +139,14 @@ async def prepare_guest(bot: "MiracleVM", vps: VPS) -> ProvisionResult:
             log.info("Dropped %d dead sshx session(s) on %s", len(vps.sessions) - len(alive), vps.name)
 
     if bot.settings.sshx_auto_install:
-        result.sshx = await bot.docker.install_sshx(vps)
+        result.sshx, result.sshx_detail = await bot.docker.ensure_sshx(vps)
         await bot.store.update(vps.name, sshx_installed=result.sshx)
+        if not result.sshx:
+            # Not fatal: it is retried every few minutes and again the moment
+            # somebody opens a terminal.  Keep the reason for the owner.
+            log.warning(
+                "sshx install on %s failed: %s", vps.name, result.sshx_detail[:400]
+            )
     return result
 
 
@@ -208,6 +215,7 @@ async def create_machine(
     prepared = await prepare_guest(bot, vps)
     result.hostname = prepared.hostname
     result.sshx = prepared.sshx
+    result.sshx_detail = prepared.sshx_detail
     result.guest_os = prepared.guest_os
     await bot.store.update(
         vps.name,
@@ -216,6 +224,7 @@ async def create_machine(
         suspended_at=None,
         sshx_installed=result.sshx or vps.sshx_installed,
     )
+    bot.arm_guard(vps.name)
     return result
 
 
@@ -234,9 +243,87 @@ async def provision_vps(
         prepared = await prepare_guest(bot, vps)
         result.hostname = prepared.hostname
         result.sshx = prepared.sshx
+        result.sshx_detail = prepared.sshx_detail
         result.guest_os = prepared.guest_os
     if result.running:
         await bot.store.update(vps.name, state=STATE_RUNNING)
+        bot.arm_guard(vps.name)
     if notify and result.running and result.ssh_ready:
         await notify_owner(bot, vps, vps_ready_embed(vps, bot.settings))
+    return result
+
+
+async def resize_machine(
+    bot: "MiracleVM",
+    vps: VPS,
+    *,
+    ram: int,
+    cores: int,
+    disk: int,
+    on_step: StepHook | None = None,
+) -> ProvisionResult:
+    """Re-cut one machine with new RAM / CPU / disk, keeping its disk.
+
+    A container's resources are fixed at creation, so the machine is rebuilt
+    on the same volume: the guest keeps its files, but gets the new size.
+    The old numbers are put back if the new container refuses to boot.
+    """
+    settings = bot.settings
+    result = ProvisionResult()
+    old = (vps.ram, vps.cores, vps.disk)
+
+    def step(text: str, percent: int) -> None:
+        if on_step:
+            on_step(text, percent)
+
+    step("closing terminals before the resize", 6)
+    for session in vps.live_sessions:
+        try:
+            await bot.docker.stop_session(vps, session.pid)
+        except VPSRuntimeError:
+            pass
+    await bot.store.drop_sessions(vps.name, keep=[])
+
+    step(f"re-cutting the machine - {ram} MB · {cores} vCPU · {disk} GB", 14)
+    await bot.store.update(
+        vps.name, ram=ram, cores=cores, disk=disk, state=STATE_INSTALLING
+    )
+    try:
+        await bot.docker.remove_container(vps)
+        await bot.docker.create(vps)
+    except VPSRuntimeError as exc:
+        result.errors.append(str(exc))
+        await bot.store.update(
+            vps.name, ram=old[0], cores=old[1], disk=old[2], state=STATE_OFF
+        )
+        try:
+            await bot.docker.create(vps)
+            step("restored the previous specification", 20)
+        except VPSRuntimeError:
+            pass
+        return result
+
+    step("booting on the new specification", 35)
+    waited = await wait_running(bot, vps, timeout=settings.boot_timeout, on_step=on_step)
+    result.running = waited.running
+    result.ssh_ready = waited.ssh_ready
+    result.runstate = waited.runstate
+    result.ports_tried = waited.ports_tried
+    if not (waited.running and waited.ssh_ready):
+        result.errors.extend(
+            waited.errors or ["The machine did not come back after the change."]
+        )
+        await bot.store.update(vps.name, state=STATE_OFF, last_state="resize-failed")
+        return result
+
+    step("applying the new size inside the guest", 88)
+    prepared = await prepare_guest(bot, vps)
+    result.hostname = prepared.hostname
+    result.sshx = prepared.sshx
+    result.sshx_detail = prepared.sshx_detail
+    result.guest_os = prepared.guest_os
+    await bot.store.update(
+        vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
+    )
+    bot.arm_guard(vps.name)
     return result

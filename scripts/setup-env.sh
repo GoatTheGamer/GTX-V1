@@ -94,11 +94,14 @@ ask PUBLIC_HOST "Public IP or hostname members connect to" "$DEFAULT_HOST"
 ask SSH_PORT_BASE "First published port" "$(fallback SSH_PORT_BASE 22000)"
 
 # ---------------------------------------------------------------------------
-# Machine specification (one for every machine)
+# Default machine specification (staff can pass a different size to `create`
+# and change it later with `spec`)
 # ---------------------------------------------------------------------------
-ask VPS_RAM "RAM per machine in MB (6144 = 6 GB)" "$(fallback VPS_RAM 6144)"
-ask VPS_CPUS "CPU cores per machine" "$(fallback VPS_CPUS 4)"
-ask VPS_DISK "Disk per machine in GB" "$(fallback VPS_DISK 150)"
+ask VPS_RAM "Default RAM per machine in MB (6144 = 6 GB)" "$(fallback VPS_RAM 6144)"
+ask VPS_CPUS "Default CPU cores per machine" "$(fallback VPS_CPUS 4)"
+ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 150)"
+ask MAX_VPS_PER_USER "Machines one member may own (0 = no limit)" \
+    "$(fallback MAX_VPS_PER_USER 0)"
 
 DEFAULT_OS=$(fallback DEFAULT_DISTRO debian13)
 ask DEFAULT_DISTRO "Default OS (debian13 / debian12 / ubuntu2204 / ubuntu2404)" "$DEFAULT_OS"
@@ -145,6 +148,8 @@ IFS=$OLD_IFS
 ask QEMU_GUARD "Suspend a machine when QEMU is installed inside it (true/false)" \
     "$(fallback QEMU_GUARD true)"
 ask QEMU_INTERVAL "Seconds between QEMU checks" "$(fallback QEMU_INTERVAL 90)"
+ask QEMU_GRACE "Quiet seconds after a boot before QEMU is checked (so deployment is never flagged)" \
+    "$(fallback QEMU_GRACE 120)"
 ask SSHX_MAX_SESSIONS "Max sshx terminals per machine (0 = unlimited)" \
     "$(fallback SSHX_MAX_SESSIONS 0)"
 
@@ -167,10 +172,11 @@ BOT_OWNER_ID=$BOT_OWNER_ID
 PREFIX=$PREFIX
 PUBLIC_HOST=$PUBLIC_HOST
 
-# One specification for every machine
+# Default specification (a different size can be given to create/spec)
 VPS_RAM=$VPS_RAM
 VPS_CPUS=$VPS_CPUS
 VPS_DISK=$VPS_DISK
+MAX_VPS_PER_USER=$MAX_VPS_PER_USER
 
 SSH_PORT_BASE=$SSH_PORT_BASE
 PORT_SPAN=1000
@@ -181,6 +187,7 @@ SSHX_AUTO_INSTALL=true
 SSHX_MAX_SESSIONS=$SSHX_MAX_SESSIONS
 QEMU_GUARD=$QEMU_GUARD
 QEMU_INTERVAL=$QEMU_INTERVAL
+QEMU_GRACE=$QEMU_GRACE
 CONTAINER_PREFIX=MIRACLE
 RESTART_POLICY=unless-stopped
 VPS_TTL_DAYS=30
@@ -202,7 +209,8 @@ printf '   token      %s...  (hidden)\n' "$MASKED"
 printf '   owner      %s\n' "$BOT_OWNER_ID"
 printf '   prefix     %s\n' "$PREFIX"
 printf '   public     %s\n' "$PUBLIC_HOST"
-printf '   machines   %s MB RAM / %s vCPU / %s GB disk\n' "$VPS_RAM" "$VPS_CPUS" "$VPS_DISK"
+printf '   machines   %s MB RAM / %s vCPU / %s GB disk (limit per member: %s)\n' \
+    "$VPS_RAM" "$VPS_CPUS" "$VPS_DISK" "$MAX_VPS_PER_USER"
 printf '   default OS %s\n' "$DEFAULT_DISTRO"
 printf '   nodes      %s\n' "$NODES"
 printf '   qemu guard %s\n\n' "$QEMU_GUARD"

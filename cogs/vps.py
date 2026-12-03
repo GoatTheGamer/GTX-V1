@@ -19,7 +19,7 @@ from core.checks import is_staff
 from core.distros import distro_choices, get_distro
 from core.docker_manager import VPSRuntimeError, random_password, random_vm_name
 from core.emoji import icon
-from core.provisioning import create_machine, provision_vps
+from core.provisioning import create_machine, provision_vps, resize_machine
 from core.store import (
     STATE_INSTALLING,
     STATE_OFF,
@@ -32,11 +32,16 @@ from core.ui import (
     ConfirmView,
     DeployAnimator,
     ManageView,
+    VPSPickerView,
     create_prompt_embed,
+    deploy_embed,
     error_embed,
     info_embed,
+    machine_list_embed,
     ok_embed,
+    password_embed,
     sessions_embed,
+    spec_change_embed,
     stats_embed,
     suspended_embed,
     terminal_embed,
@@ -45,7 +50,13 @@ from core.ui import (
     vps_ready_embed,
     warn_embed,
 )
-from core.utils import iso, utcnow
+from core.utils import (
+    iso,
+    parse_cores,
+    parse_disk_gb,
+    parse_ram_mb,
+    utcnow,
+)
 
 log = logging.getLogger("miracle.vps")
 
@@ -63,6 +74,9 @@ class CreateView(discord.ui.View):
         member: discord.Member,
         distro_key: str,
         node: str,
+        ram: int | None = None,
+        cores: int | None = None,
+        disk: int | None = None,
     ) -> None:
         super().__init__(timeout=300)
         self.cog = cog
@@ -71,6 +85,9 @@ class CreateView(discord.ui.View):
         self.distro_key = distro_key
         self.node = node
         settings = cog.bot.settings
+        self.ram = ram or settings.vps_ram
+        self.cores = cores or settings.vps_cores
+        self.disk = disk or settings.vps_disk
 
         os_select = discord.ui.Select(
             placeholder="Choose the operating system…",
@@ -131,6 +148,9 @@ class CreateView(discord.ui.View):
             settings=self.cog.bot.settings,
             distro=self.distro_key,
             node=self.node,
+            ram=self.ram,
+            cores=self.cores,
+            disk=self.disk,
         )
 
     async def _choose_os(self, interaction: discord.Interaction) -> None:
@@ -161,6 +181,9 @@ class CreateView(discord.ui.View):
             self.distro_key,
             node=self.node,
             channel=interaction.channel,
+            ram=self.ram,
+            cores=self.cores,
+            disk=self.disk,
         )
 
 
@@ -172,18 +195,51 @@ class VPSCog(commands.Cog):
 
     # --------------------------------------------------------------- helpers
     async def _resolve_vps(
-        self, ctx: commands.Context, member: Optional[discord.Member] = None
+        self, ctx: commands.Context, raw: Optional[str] = None
     ) -> Optional[VPS]:
-        if member is not None and member.id != ctx.author.id:
-            if not self.bot.is_staff(ctx.author):
+        """Find the machine a command is about.
+
+        `raw` can be a machine name, a member mention/ID, or nothing (your own).
+        A member may own as many machines as they like - when there is more
+        than one, a menu appears instead of guessing which one they meant.
+        """
+        target: discord.abc.User = ctx.author
+        if raw:
+            explicit = self.bot.store.get(raw.strip())
+            if explicit is not None:
+                if not self.bot.can_manage(ctx.author, explicit):
+                    await ctx.reply(
+                        embed=error_embed(
+                            "Not allowed",
+                            "Only the owner of that machine or a bot admin can act on it.",
+                        ),
+                        mention_author=False,
+                    )
+                    return None
+                return explicit
+            try:
+                target = await commands.MemberConverter().convert(ctx, raw)
+            except commands.BadArgument:
                 await ctx.reply(
-                    embed=error_embed("Not allowed", "Only staff can act on another member's machine."),
+                    embed=error_embed(
+                        "Unknown machine",
+                        f"`{raw}` is not a machine name or a member. "
+                        f"Run `{ctx.prefix}vps` to see your machines.",
+                    ),
                     mention_author=False,
                 )
                 return None
-        target = member or ctx.author
-        vps = self.bot.store.vps_for(target.id)
-        if vps is None:
+            if target.id != ctx.author.id and not self.bot.is_staff(ctx.author):
+                await ctx.reply(
+                    embed=error_embed(
+                        "Not allowed", "Only staff can act on another member's machine."
+                    ),
+                    mention_author=False,
+                )
+                return None
+
+        owned = self.bot.store.vps_all_for(target.id)
+        if not owned:
             who = "You don't" if target.id == ctx.author.id else f"{target.mention} doesn't"
             await ctx.reply(
                 embed=info_embed(
@@ -194,7 +250,49 @@ class VPSCog(commands.Cog):
                 mention_author=False,
             )
             return None
-        return vps
+        if len(owned) == 1:
+            return owned[0]
+
+        view = VPSPickerView(owned, author_id=ctx.author.id)
+        message = await ctx.reply(
+            embed=machine_list_embed(owned, prefix=ctx.prefix, owner=target),
+            view=view,
+            mention_author=False,
+        )
+        await view.wait()
+        if view.choice is None:
+            try:
+                await message.edit(view=None)
+            except discord.HTTPException:
+                pass
+            return None
+        return self.bot.store.get(view.choice)
+
+    @staticmethod
+    def _spec(
+        ram_raw: Optional[str],
+        cores_raw: Optional[str],
+        disk_raw: Optional[str],
+        *,
+        ram: int,
+        cores: int,
+        disk: int,
+    ) -> tuple[int, int, int]:
+        """Parse `[ram] [core] [disk]`, falling back to the current numbers."""
+        try:
+            new_ram = parse_ram_mb(ram_raw) if ram_raw else ram
+            new_cores = parse_cores(cores_raw) if cores_raw else cores
+            new_disk = parse_disk_gb(disk_raw) if disk_raw else disk
+        except ValueError as exc:
+            raise commands.BadArgument(str(exc)) from exc
+
+        if not 512 <= new_ram <= 65536:
+            raise commands.BadArgument("RAM must be between 512 MB and 64 GB.")
+        if not 1 <= new_cores <= 64:
+            raise commands.BadArgument("Cores must be between 1 and 64.")
+        if not 5 <= new_disk <= 2000:
+            raise commands.BadArgument("Disk must be between 5 GB and 2000 GB.")
+        return new_ram, new_cores, new_disk
 
     def _unique_name(self) -> str:
         prefix = self.bot.settings.container_prefix
@@ -227,28 +325,55 @@ class VPSCog(commands.Cog):
     @commands.command(name="create", aliases=["deploy", "new"])
     @commands.guild_only()
     @is_staff()
-    async def create(self, ctx: commands.Context, member: discord.Member) -> None:
-        """Deploy the standard machine for a member: `>create @user`."""
+    async def create(
+        self,
+        ctx: commands.Context,
+        member: discord.Member,
+        ram: Optional[str] = None,
+        cores: Optional[str] = None,
+        disk: Optional[str] = None,
+    ) -> None:
+        """Deploy a machine: `>create @user [ram] [cpu] [disk]`.
+
+        Examples: `>create @user` (standard size), `>create @user 8 6 200`.
+        A member can own as many machines as they want.
+        """
         if member.bot:
             await ctx.reply(
                 embed=error_embed("Invalid member", "Bots can't own a machine."),
                 mention_author=False,
             )
             return
-        existing = self.bot.store.vps_for(member.id)
-        if existing is not None:
+
+        settings = self.bot.settings
+        limit = settings.max_vps_per_user
+        if limit and self.bot.store.owned_count(member.id) >= limit:
             await ctx.reply(
                 embed=error_embed(
-                    "Already deployed",
-                    f"{member.mention} already owns `{existing.name}`. Delete it first "
-                    f"(`{ctx.prefix}delete vps @user`) or reinstall it.",
+                    "Limit reached",
+                    f"{member.mention} already owns **{limit}** machine(s). "
+                    f"Delete one with `{ctx.prefix}delete vps @user` first.",
                 ),
                 mention_author=False,
             )
             return
 
-        settings = self.bot.settings
-        view = CreateView(self, ctx.author, member, settings.default_distro, settings.default_node)
+        new_ram, new_cores, new_disk = self._spec(
+            ram, cores, disk,
+            ram=settings.vps_ram,
+            cores=settings.vps_cores,
+            disk=settings.vps_disk,
+        )
+        view = CreateView(
+            self,
+            ctx.author,
+            member,
+            settings.default_distro,
+            settings.default_node,
+            ram=new_ram,
+            cores=new_cores,
+            disk=new_disk,
+        )
         await ctx.reply(embed=view.summary(), view=view, mention_author=False)
 
     async def deploy(
@@ -258,6 +383,9 @@ class VPSCog(commands.Cog):
         *,
         node: Optional[str] = None,
         channel: Optional[discord.abc.Messageable] = None,
+        ram: Optional[int] = None,
+        cores: Optional[int] = None,
+        disk: Optional[int] = None,
     ) -> Optional[VPS]:
         """Build the container, animate the progress, then hand over the panel."""
         bot = self.bot
@@ -265,6 +393,9 @@ class VPSCog(commands.Cog):
         distro = get_distro(distro_key)
         node_name = node or settings.default_node
         node_obj = settings.node(node_name)
+        ram = ram or settings.vps_ram
+        cores = cores or settings.vps_cores
+        disk = disk or settings.vps_disk
 
         if not channel:
             log.warning("Deploy called without a channel; the panel will only be DM'd")
@@ -275,9 +406,9 @@ class VPSCog(commands.Cog):
         vps = VPS(
             name=name,
             owner_id=member.id,
-            ram=settings.vps_ram,
-            cores=settings.vps_cores,
-            disk=settings.vps_disk,
+            ram=ram,
+            cores=cores,
+            disk=disk,
             renew=True,
             root_pass=password,
             ssh_port=port,
@@ -298,7 +429,15 @@ class VPSCog(commands.Cog):
             return vps
 
         message = await channel.send(
-            embed=create_prompt_embed(member, settings=settings, distro=distro.key, node=node_name)
+            embed=create_prompt_embed(
+                member,
+                settings=settings,
+                distro=distro.key,
+                node=node_name,
+                ram=ram,
+                cores=cores,
+                disk=disk,
+            )
         )
         animator = DeployAnimator(
             message, vps, node_label=node_obj.label, distro_key=distro.key
@@ -370,9 +509,9 @@ class VPSCog(commands.Cog):
     @commands.command(name="reinstall", aliases=["rebuild", "redeploy"])
     @commands.guild_only()
     @is_staff()
-    async def reinstall(self, ctx: commands.Context, member: discord.Member) -> None:
+    async def reinstall(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Wipe a machine's disk and rebuild it fresh with a new password."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
 
@@ -391,7 +530,17 @@ class VPSCog(commands.Cog):
             await msg.edit(embed=info_embed("Reinstall cancelled"), view=None)
             return
 
-        await msg.edit(embed=info_embed("Rebuilding", f"Rebuilding `{vps.name}`…"), view=None)
+        settings = self.bot.settings
+        animator = DeployAnimator(
+            msg,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Reinstalling",
+        )
+        animator.set("closing terminals", 6)
+        animator.start()
+
         password = random_password(24)
         for session in vps.live_sessions:
             await self.bot.docker.stop_session(vps, session.pid)
@@ -408,20 +557,39 @@ class VPSCog(commands.Cog):
             )
         except VPSRuntimeError as exc:
             await self.bot.store.update(vps.name, state=STATE_OFF)
-            await msg.edit(embed=error_embed("Reinstall failed", truncate(str(exc), 900)))
+            await animator.stop(
+                final=error_embed("Reinstall failed", truncate(str(exc), 900))
+            )
             return
 
+        animator.set("building a fresh machine", 22)
         fresh = self.bot.store.get(vps.name) or vps
-        result = await create_machine(self.bot, fresh)
+        result = await create_machine(self.bot, fresh, on_step=animator.set)
         fresh = self.bot.store.get(vps.name) or fresh
-        await msg.edit(
-            embed=vps_manage_embed(
-                fresh,
-                await self.bot.docker.probe(fresh),
-                self.bot.settings,
-                await self._safe_stats(fresh) if result.ssh_ready else None,
+
+        if not (result.running and result.ssh_ready):
+            await animator.stop(
+                final=error_embed(
+                    "Reinstall finished, but the machine is not reachable",
+                    truncate("\n\n".join(result.errors) or "It did not boot again.", 1200),
+                )
+            )
+            return
+
+        state = await self.bot.docker.probe(fresh)
+        panel = ManageView(self.bot, fresh.name)
+        panel.apply_state(state, suspended=False)
+        self.bot.add_view(panel)
+        animator.set("ready - opening the panel", 100)
+        await animator.stop(
+            final=vps_manage_embed(
+                fresh, state, self.bot.settings, await self._safe_stats(fresh)
             )
         )
+        try:
+            await msg.edit(view=panel)
+        except discord.HTTPException:
+            pass
         try:
             owner = self.bot.get_user(vps.owner_id) or await self.bot.fetch_user(vps.owner_id)
             await owner.send(embed=vps_ready_embed(fresh, self.bot.settings))
@@ -431,9 +599,9 @@ class VPSCog(commands.Cog):
     # ------------------------------------------------------------------ panel
     @commands.command(name="manage", aliases=["panel", "control"])
     @commands.guild_only()
-    async def manage(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def manage(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Open the control panel (buttons for everything)."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         async with ctx.typing():
@@ -442,14 +610,78 @@ class VPSCog(commands.Cog):
     @commands.command(name="myvps", aliases=["me", "mine"])
     @commands.guild_only()
     async def myvps(self, ctx: commands.Context) -> None:
-        """A quick look at your own machine."""
-        await self.manage(ctx)
+        """A quick look at your machines - pick one when you own several."""
+        owned = self.bot.store.vps_all_for(ctx.author.id)
+        if not owned:
+            await ctx.reply(
+                embed=info_embed(
+                    "No machine found",
+                    f"You don't have a machine yet. Staff can deploy one with "
+                    f"`{ctx.prefix}create {ctx.author.mention}`.",
+                ),
+                mention_author=False,
+            )
+            return
+        if len(owned) == 1:
+            async with ctx.typing():
+                await self._send_panel(ctx, owned[0])
+            return
+        view = VPSPickerView(owned, author_id=ctx.author.id)
+        message = await ctx.reply(
+            embed=machine_list_embed(owned, prefix=ctx.prefix, owner=ctx.author),
+            view=view,
+            mention_author=False,
+        )
+        await view.wait()
+        if view.choice:
+            vps = self.bot.store.get(view.choice)
+            if vps is not None:
+                async with ctx.typing():
+                    await self._send_panel(ctx, vps)
+            return
+        try:
+            await message.edit(view=None)
+        except discord.HTTPException:
+            pass
+
+    @commands.command(name="vps", aliases=["machines", "myservers"])
+    @commands.guild_only()
+    async def vps_list(self, ctx: commands.Context, target: Optional[str] = None) -> None:
+        """Every machine you own (staff may name a member): `>vps`."""
+        member: discord.abc.User = ctx.author
+        if target:
+            try:
+                member = await commands.MemberConverter().convert(ctx, target)
+            except commands.BadArgument:
+                await ctx.reply(
+                    embed=error_embed("Unknown member", "Mention the member or use their ID."),
+                    mention_author=False,
+                )
+                return
+            if member.id != ctx.author.id and not self.bot.is_staff(ctx.author):
+                await ctx.reply(
+                    embed=error_embed("Not allowed", "Only staff can list another member's machines."),
+                    mention_author=False,
+                )
+                return
+        owned = self.bot.store.vps_all_for(member.id)
+        if not owned:
+            who = "You don't" if member.id == ctx.author.id else f"{member.mention} doesn't"
+            await ctx.reply(
+                embed=info_embed("No machines", f"{who} own any machine yet."),
+                mention_author=False,
+            )
+            return
+        await ctx.reply(
+            embed=machine_list_embed(owned, prefix=ctx.prefix, owner=member),
+            mention_author=False,
+        )
 
     @commands.command(name="info", aliases=["details"])
     @commands.guild_only()
-    async def info(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def info(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Detailed information about a machine."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         state = await self.bot.docker.probe(vps)
@@ -458,6 +690,179 @@ class VPSCog(commands.Cog):
             stats = await self._safe_stats(vps)
         await ctx.reply(
             embed=vps_manage_embed(vps, state, self.bot.settings, stats), mention_author=False
+        )
+
+    # -------------------------------------------------------------------- spec
+    @commands.command(name="spec", aliases=["resize", "scale", "specs"])
+    @commands.guild_only()
+    async def spec(self, ctx: commands.Context, *, args: str = "") -> None:
+        """Change a machine's specification: `>spec [ram] [core] [disk]`.
+
+        Examples: `>spec 8 6 200`, `>spec 12` (keep cores and disk).
+        Staff: `>spec @user 8 6 200`. The disk is kept while it resizes.
+        """
+        tokens = (args or "").split()
+        target: Optional[str] = None
+        if tokens and (
+            tokens[0].startswith("<@")
+            or (tokens[0].isdigit() and len(tokens[0]) >= 15)
+        ):
+            target = tokens.pop(0)
+
+        if not tokens or len(tokens) > 3:
+            await ctx.reply(
+                embed=info_embed(
+                    f"{icon('gear')} Change the specification",
+                    f"`{ctx.prefix}spec [ram] [core] [disk]`\n"
+                    f"Example: `{ctx.prefix}spec 8 6 200`\n"
+                    f"`{ctx.prefix}spec 12` only changes the RAM.\n"
+                    "-# omit a value to keep it · the disk is kept while it resizes",
+                ),
+                mention_author=False,
+            )
+            return
+
+        member: Optional[discord.Member] = None
+        if target:
+            try:
+                member = await commands.MemberConverter().convert(ctx, target)
+            except commands.BadArgument:
+                await ctx.reply(
+                    embed=error_embed("Unknown member", "Mention the member or use their ID."),
+                    mention_author=False,
+                )
+                return
+            if member.id != ctx.author.id and not self.bot.is_staff(ctx.author):
+                await ctx.reply(
+                    embed=error_embed(
+                        "Not allowed", "Only staff can resize another member's machine."
+                    ),
+                    mention_author=False,
+                )
+                return
+
+        vps = await self._resolve_vps(ctx, member.mention if member else None)
+        if vps is None:
+            return
+
+        ram_raw = tokens[0] if len(tokens) > 0 else None
+        cores_raw = tokens[1] if len(tokens) > 1 else None
+        disk_raw = tokens[2] if len(tokens) > 2 else None
+        ram, cores, disk = self._spec(
+            ram_raw, cores_raw, disk_raw, ram=vps.ram, cores=vps.cores, disk=vps.disk
+        )
+        if (ram, cores, disk) == (vps.ram, vps.cores, vps.disk):
+            await ctx.reply(
+                embed=info_embed(
+                    "Nothing to change",
+                    f"`{vps.name}` already runs **{vps.ram} MB** / **{vps.cores} vCPU** / "
+                    f"**{vps.disk} GB**. Give at least one different value.",
+                ),
+                mention_author=False,
+            )
+            return
+
+        confirm = ConfirmView(ctx.author.id, confirm_label="Resize")
+        message = await ctx.reply(
+            embed=spec_change_embed(vps, ram, cores, disk), view=confirm, mention_author=False
+        )
+        await confirm.wait()
+        if not confirm.value:
+            await message.edit(embed=info_embed("Resize cancelled"), view=None)
+            return
+
+        settings = self.bot.settings
+        animator = DeployAnimator(
+            message,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Resizing",
+        )
+        animator.set("queued - closing terminals", 4)
+        await message.edit(view=None)
+        animator.start()
+
+        try:
+            result = await resize_machine(
+                self.bot, vps, ram=ram, cores=cores, disk=disk, on_step=animator.set
+            )
+        except Exception as exc:  # noqa: BLE001 - always show something
+            log.exception("Resize of %s crashed", vps.name)
+            await animator.stop(final=error_embed("Resize failed", truncate(str(exc), 900)))
+            return
+
+        fresh = self.bot.store.get(vps.name) or vps
+        if not (result.running and result.ssh_ready):
+            await animator.stop(
+                final=error_embed(
+                    "Resize finished, but the machine is not reachable",
+                    truncate("\n\n".join(result.errors) or "It did not boot again.", 1200)
+                    + f"\n\n-# try `{ctx.prefix}repair {fresh.name}`",
+                )
+            )
+            return
+
+        state = await self.bot.docker.probe(fresh)
+        panel = ManageView(self.bot, fresh.name)
+        panel.apply_state(state, suspended=False)
+        self.bot.add_view(panel)
+        animator.set("new specification applied", 100)
+        await animator.stop(
+            final=vps_manage_embed(
+                fresh, state, settings, await self._safe_stats(fresh)
+            )
+        )
+        try:
+            await message.edit(view=panel)
+        except discord.HTTPException:
+            pass
+        await ctx.send(
+            embed=ok_embed(
+                f"{icon('gear')} Specification applied",
+                f"`{fresh.name}` now runs **{ram} MB RAM · {cores} vCPU · {disk} GB SSD**.\n"
+                "Its disk was kept - only the size changed.",
+            )
+        )
+
+    # -------------------------------------------------------------- credentials
+    @commands.command(name="password", aliases=["creds", "rootpass"])
+    @commands.guild_only()
+    @commands.cooldown(2, 60, commands.BucketType.user)
+    async def password(self, ctx: commands.Context, target: Optional[str] = None) -> None:
+        """Have the root password sent to your DMs (never posted in chat)."""
+        vps = await self._resolve_vps(ctx, target)
+        if vps is None:
+            return
+        if not vps.root_pass:
+            await ctx.reply(
+                embed=error_embed(
+                    "No password on record",
+                    f"`{vps.name}` has no stored root password. Rebuild it with "
+                    f"`{ctx.prefix}reinstall {vps.name}`.",
+                ),
+                mention_author=False,
+            )
+            return
+        try:
+            await ctx.author.send(embed=password_embed(vps))
+        except (discord.Forbidden, discord.HTTPException):
+            await ctx.reply(
+                embed=warn_embed(
+                    f"{icon('lock')} Your DMs are closed",
+                    "Enable direct messages from this server, then run the command again. "
+                    "Credentials are never posted in a channel.",
+                ),
+                mention_author=False,
+            )
+            return
+        await ctx.reply(
+            embed=ok_embed(
+                f"{icon('key')} Credentials sent",
+                "The root password for `" + vps.name + "` is in your DMs.\n"
+                "-# keep it private - anyone with it can enter the machine",
+            ),
+            mention_author=False,
         )
 
     # -------------------------------------------------------------- terminals
@@ -520,18 +925,18 @@ class VPSCog(commands.Cog):
     @commands.command(name="sshx", aliases=["terminal", "webterm", "shell"])
     @commands.guild_only()
     @commands.cooldown(3, 60, commands.BucketType.user)
-    async def sshx(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def sshx(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Open a NEW sshx browser terminal - existing sessions keep running."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         await self._new_session(ctx, vps, ctx.author)
 
     @commands.command(name="sessions", aliases=["terminals", "links"])
     @commands.guild_only()
-    async def sessions(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def sessions(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Every terminal currently open on the machine."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         await ctx.reply(embed=sessions_embed(vps), mention_author=False)
@@ -539,10 +944,10 @@ class VPSCog(commands.Cog):
     @commands.command(name="endsession", aliases=["closeterm", "endshell"])
     @commands.guild_only()
     async def endsession(
-        self, ctx: commands.Context, session_id: str, member: Optional[discord.Member] = None
+        self, ctx: commands.Context, session_id: str, target: Optional[str] = None
     ) -> None:
         """Close one terminal by its id (`sessions` shows the ids)."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         found = next(
@@ -571,9 +976,9 @@ class VPSCog(commands.Cog):
 
     @commands.command(name="endall", aliases=["closeterms"])
     @commands.guild_only()
-    async def endall(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def endall(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Close every terminal on the machine."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         count = len(vps.live_sessions)
@@ -588,9 +993,9 @@ class VPSCog(commands.Cog):
     # ------------------------------------------------------------------ stats
     @commands.command(name="usage", aliases=["live", "meter"])
     @commands.guild_only()
-    async def usage(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def usage(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Live CPU, RAM and disk, read from inside the guest."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         if vps.is_suspended:
@@ -610,9 +1015,9 @@ class VPSCog(commands.Cog):
     # ------------------------------------------------------------------ power
     @commands.command(name="suspend", aliases=["pause", "freeze"])
     @commands.guild_only()
-    async def suspend(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def suspend(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Freeze the machine with `docker pause` - memory and disk are kept."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         if vps.is_suspended:
@@ -621,79 +1026,144 @@ class VPSCog(commands.Cog):
                 mention_author=False,
             )
             return
-        async with ctx.typing():
-            try:
-                await self.bot.docker.suspend(vps)
-            except VPSRuntimeError as exc:
-                await ctx.reply(embed=error_embed("Could not suspend", str(exc)), mention_author=False)
-                return
-            await self.bot.store.update(
-                vps.name,
-                state=STATE_SUSPENDED,
-                suspend_reason=f"suspended by {ctx.author}",
-                suspended_at=iso(utcnow()),
-            )
-        fresh = self.bot.store.get(vps.name) or vps
-        await ctx.reply(
-            embed=suspended_embed(
-                fresh, f"suspended by {ctx.author}", by_system=False
+        settings = self.bot.settings
+        reason = f"suspended by {ctx.author}"
+        message = await ctx.reply(
+            embed=deploy_embed(
+                vps, step="freezing the machine", percent=40, action="Suspending"
             ),
             mention_author=False,
         )
+        animator = DeployAnimator(
+            message,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Suspending",
+        )
+        animator.set("freezing the machine", 40)
+        animator.start()
+
+        try:
+            await self.bot.docker.suspend(vps)
+        except VPSRuntimeError as exc:
+            await animator.stop(final=error_embed("Could not suspend", str(exc)))
+            return
+        await self.bot.store.update(
+            vps.name,
+            state=STATE_SUSPENDED,
+            suspend_reason=reason,
+            suspended_at=iso(utcnow()),
+        )
+        fresh = self.bot.store.get(vps.name) or vps
+        animator.set("frozen - memory and disk kept", 100)
+        await animator.stop(final=suspended_embed(fresh, reason, by_system=False))
 
     @commands.command(name="resume", aliases=["unpause", "thaw", "start", "boot"])
     @commands.guild_only()
-    async def resume(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def resume(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Continue a suspended machine exactly where it stopped."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
-        async with ctx.typing():
-            try:
-                await self.bot.docker.resume(vps)
-            except VPSRuntimeError as exc:
-                await ctx.reply(embed=error_embed("Could not resume", str(exc)), mention_author=False)
-                return
-            await self.bot.store.update(
-                vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
-            )
-            self.bot.schedule_recovery(vps.name)
-        await ctx.reply(
-            embed=ok_embed(
-                f"{icon('running')} Machine running",
-                f"`{vps.name}` is live again. `{ctx.prefix}sshx` opens a terminal.",
+        settings = self.bot.settings
+        message = await ctx.reply(
+            embed=deploy_embed(
+                vps, step="unfreezing the machine", percent=35, action="Resuming"
             ),
             mention_author=False,
+        )
+        animator = DeployAnimator(
+            message,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Resuming",
+        )
+        animator.set("unfreezing the machine", 35)
+        animator.start()
+
+        try:
+            await self.bot.docker.resume(vps)
+        except VPSRuntimeError as exc:
+            await animator.stop(final=error_embed("Could not resume", str(exc)))
+            return
+        await self.bot.store.update(
+            vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
+        )
+        self.bot.arm_guard(vps.name)
+        self.bot.schedule_recovery(vps.name)
+        animator.set("live again - restoring its terminals", 100)
+        await animator.stop(
+            final=ok_embed(
+                f"{icon('running')} Machine running",
+                f"`{vps.name}` is live again and picks up exactly where it stopped.\n"
+                f"`{ctx.prefix}sshx` opens a terminal.",
+            )
         )
 
     @commands.command(name="restart", aliases=["reboot"])
     @commands.guild_only()
-    async def restart(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def restart(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Reboot the machine."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
-        async with ctx.typing():
-            try:
-                await self.bot.docker.restart(vps)
-            except VPSRuntimeError as exc:
-                await ctx.reply(embed=error_embed("Could not restart", str(exc)), mention_author=False)
-                return
-            await self.bot.store.update(
-                vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
-            )
-            self.bot.schedule_recovery(vps.name)
-        await ctx.reply(
-            embed=ok_embed(f"{icon('refresh')} Rebooting", f"`{vps.name}` is restarting."),
+
+        settings = self.bot.settings
+        message = await ctx.reply(
+            embed=deploy_embed(
+                vps, step="stopping the guest", percent=10, action="Restarting"
+            ),
             mention_author=False,
         )
+        animator = DeployAnimator(
+            message,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Restarting",
+        )
+        animator.set("stopping the guest", 12)
+        animator.start()
+
+        try:
+            await self.bot.docker.restart(vps)
+        except VPSRuntimeError as exc:
+            await animator.stop(final=error_embed("Could not restart", str(exc)))
+            return
+        await self.bot.store.update(
+            vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
+        )
+        animator.set("waiting for it to come back", 45)
+        result = await provision_vps(
+            self.bot, vps, notify=False, timeout=min(300, settings.boot_timeout)
+        )
+        fresh = self.bot.store.get(vps.name) or vps
+        state = await self.bot.docker.probe(fresh)
+        panel = ManageView(self.bot, fresh.name)
+        panel.apply_state(state, suspended=False)
+        self.bot.add_view(panel)
+        animator.set("back online" if result.ssh_ready else "still booting", 100)
+        await animator.stop(
+            final=vps_manage_embed(
+                fresh,
+                state,
+                settings,
+                await self._safe_stats(fresh) if result.ssh_ready else None,
+            )
+        )
+        try:
+            await message.edit(view=panel)
+        except discord.HTTPException:
+            pass
 
     @commands.command(name="stop", aliases=["halt", "shutdown"])
     @commands.guild_only()
     @is_staff()
-    async def stop(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def stop(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Power the machine off (keeps the disk). Staff only."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         async with ctx.typing():
@@ -710,52 +1180,83 @@ class VPSCog(commands.Cog):
     # ----------------------------------------------------------------- repair
     @commands.command(name="repair", aliases=["fix", "recover"])
     @commands.guild_only()
-    async def repair(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def repair(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Bring the machine back up, re-apply its hostname and reinstall sshx."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
-        async with ctx.typing():
-            state = await self.bot.docker.probe(vps)
-            try:
-                if state.status == "paused":
-                    await self.bot.docker.resume(vps)
-                elif state.status != "running":
-                    await self.bot.docker.resume(vps)
-            except VPSRuntimeError:
-                try:
-                    await self.bot.docker.create(vps)
-                except VPSRuntimeError as exc:
-                    await ctx.reply(
-                        embed=error_embed("Repair failed", truncate(str(exc), 900)),
-                        mention_author=False,
-                    )
-                    return
-            await self.bot.store.update(
-                vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
-            )
-            result = await provision_vps(self.bot, vps, notify=False)
-        status = (
-            f"{icon('ok')} online" if result.running and result.ssh_ready else f"{icon('hourglass')} still booting"
-        )
-        await ctx.reply(
-            embed=ok_embed(
-                f"{icon('tools')} Repair finished",
-                f"`{vps.name}` is {status}.\n"
-                f"hostname {'applied' if result.hostname else 'pending'} · "
-                f"sshx {'installed' if result.sshx else 'will retry'} · "
-                f"guest OS `{result.guest_os or vps.guest_os or 'unknown'}`",
+
+        settings = self.bot.settings
+        message = await ctx.reply(
+            embed=deploy_embed(
+                vps, step="inspecting the machine", percent=8, action="Repairing"
             ),
             mention_author=False,
+        )
+        animator = DeployAnimator(
+            message,
+            vps,
+            node_label=settings.node(vps.node).label,
+            distro_key=vps.distro,
+            action="Repairing",
+        )
+        animator.set("inspecting the machine", 10)
+        animator.start()
+
+        state = await self.bot.docker.probe(vps)
+        try:
+            if state.status != "running":
+                animator.set("starting it again", 18)
+                await self.bot.docker.resume(vps)
+        except VPSRuntimeError:
+            try:
+                animator.set("recreating the container", 25)
+                await self.bot.docker.create(vps)
+            except VPSRuntimeError as exc:
+                await animator.stop(
+                    final=error_embed("Repair failed", truncate(str(exc), 900))
+                )
+                return
+        await self.bot.store.update(
+            vps.name,
+            state=STATE_RUNNING,
+            suspend_reason="",
+            suspended_at=None,
+            sshx_installed=False,
+        )
+        animator.set("waiting for the guest, then reinstalling sshx", 40)
+        result = await provision_vps(
+            self.bot, vps, notify=False, timeout=min(600, settings.boot_timeout)
+        )
+        fresh = self.bot.store.get(vps.name) or vps
+        status = (
+            f"{icon('ok')} online"
+            if result.running and result.ssh_ready
+            else f"{icon('hourglass')} still booting"
+        )
+        sshx_line = (
+            f"sshx `{result.sshx_detail or 'installed'}`"
+            if result.sshx
+            else f"sshx will retry"
+            + (f"\n```{truncate(result.sshx_detail, 400)}```" if result.sshx_detail else "")
+        )
+        await animator.stop(
+            final=ok_embed(
+                f"{icon('tools')} Repair finished",
+                f"`{fresh.name}` is {status}.\n"
+                f"hostname {'applied' if result.hostname else 'pending'} · {sshx_line}\n"
+                f"guest OS `{result.guest_os or fresh.guest_os or 'unknown'}`\n"
+                f"-# open a terminal with `{ctx.prefix}sshx {fresh.name}`",
+            )
         )
 
     # ------------------------------------------------------------------- logs
     @commands.command(name="logs", aliases=["console"])
     @commands.guild_only()
     @is_staff()
-    async def logs(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
+    async def logs(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Show the last lines of a machine's container output."""
-        vps = await self._resolve_vps(ctx, member)
+        vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         tail = await self.bot.docker.logs(vps, 25)

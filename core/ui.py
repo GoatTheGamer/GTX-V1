@@ -487,15 +487,20 @@ def deploy_embed(
     frame: int = 0,
     node_label: str = "Main",
     distro_key: str | None = None,
+    action: str = "Deploying",
 ) -> discord.Embed:
-    """The animated deployment panel.  Editing this every second is the show."""
+    """The animated progress panel.  Editing this every second is the show.
+
+    The same panel drives every long action: deploying, resizing with `spec`,
+    reinstalling, repairing.
+    """
     distro = get_distro(distro_key or vps.distro)
     spinner = SPINNER[frame % len(SPINNER)]
     total = max(0, min(100, percent))
     filled = round(total / 100 * 14)
     bar = f"{BAR_FULL * filled}{BAR_EMPTY * (14 - filled)}"
     embed = discord.Embed(
-        title=f"{spinner}  Deploying `{vps.name}`",
+        title=f"{spinner}  {action} `{vps.name}`",
         description=(
             f"{distro.emoji} **{distro.label}** · {icon('node')} {node_label}\n"
             f"{RULE}\n"
@@ -505,7 +510,7 @@ def deploy_embed(
         color=COLOR_BRAND,
     )
     checks = [
-        ("image pulled", 15),
+        ("image ready", 15),
         ("container running", 35),
         ("guest booted", 55),
         ("ssh reachable", 80),
@@ -537,10 +542,16 @@ def create_prompt_embed(
     settings: "Settings",
     distro: str,
     node: str,
+    ram: int | None = None,
+    cores: int | None = None,
+    disk: int | None = None,
 ) -> discord.Embed:
-    """The `>create @user` summary: one spec, pick the OS and the node, deploy."""
+    """The `>create @user` summary: pick the OS and the node, then deploy."""
     chosen = get_distro(distro)
     target = settings.node(node)
+    ram = ram or settings.vps_ram
+    cores = cores or settings.vps_cores
+    disk = disk or settings.vps_disk
     embed = discord.Embed(
         title=f"{icon('rocket')}  New virtual machine",
         description=(
@@ -553,8 +564,7 @@ def create_prompt_embed(
     )
     embed.add_field(
         name=f"{icon('star')} Specification",
-        value=f"**{ram_text(settings.vps_ram)}** RAM\n**{settings.vps_cores}** vCPU\n"
-        f"**{settings.vps_disk}** GB SSD",
+        value=f"**{ram_text(ram)}** RAM\n**{cores}** vCPU\n**{disk}** GB SSD",
         inline=True,
     )
     embed.add_field(
@@ -800,6 +810,7 @@ class ManageView(discord.ui.View):
             await self.bot.store.update(
                 vps.name, state="running", suspend_reason="", suspended_at=None
             )
+            self.bot.arm_guard(vps.name)
             self.bot.schedule_recovery(vps.name)
             await interaction.followup.send(
                 f"{icon('running')} Machine running again.", ephemeral=True
@@ -857,6 +868,116 @@ class ManageView(discord.ui.View):
         await interaction.followup.send("Panel refreshed.", ephemeral=True)
 
 
+def machine_list_embed(vps_list: list[VPS], *, prefix: str, owner: discord.abc.User) -> discord.Embed:
+    """Every machine one member owns - a member is never limited to one."""
+    lines = []
+    for index, vps in enumerate(vps_list, start=1):
+        state = (
+            f"{icon('suspended')} suspended"
+            if vps.is_suspended
+            else f"{icon('running')} **{vps.name}**"
+        )
+        lines.append(
+            f"`{index}.` {state} · {plan_line(vps)} · {distro_label(vps.distro)}\n"
+            f"-# {len(vps.live_sessions)} terminal(s) · node `{vps.node}` · "
+            f"`{prefix}manage {vps.name}`"
+        )
+    embed = discord.Embed(
+        title=f"{icon('laptop')}  {owner.display_name} · {len(vps_list)} machine(s)",
+        description=(
+            f"You can deploy as many machines as you like - there is no limit.\n{RULE}\n"
+            + "\n".join(lines)
+        ),
+        color=COLOR_BRAND,
+    )
+    embed.set_footer(text="Pick one from the menu below, or pass its name to manage")
+    return _brand(embed, thumbnail=False)
+
+
+def spec_change_embed(vps: VPS, ram: int, cores: int, disk: int) -> discord.Embed:
+    """What `spec` is about to change, before it happens."""
+
+    def arrow(old, new, unit: str = "") -> str:
+        if old == new:
+            return f"**{new}**{unit}"
+        return f"~~{old}~~ → **{new}**{unit}"
+
+    embed = discord.Embed(
+        title=f"{icon('gear')}  New specification for `{vps.name}`",
+        description=(
+            f"The machine is rebuilt on the same disk, so files are kept.\n{RULE}"
+        ),
+        color=COLOR_ACCENT,
+    )
+    embed.add_field(name="RAM", value=arrow(vps.ram, ram, " MB"), inline=True)
+    embed.add_field(name="vCPU", value=arrow(vps.cores, cores), inline=True)
+    embed.add_field(name="Disk", value=arrow(vps.disk, disk, " GB"), inline=True)
+    embed.add_field(
+        name="Note",
+        value=(
+            "Terminals close while it resizes and it boots again. RAM and CPU apply on "
+            "that boot; the disk is kept so files survive - run `reinstall` for a fresh "
+            "disk at the new size."
+        ),
+        inline=False,
+    )
+    return _brand(embed, thumbnail=False)
+
+
+def password_embed(vps: VPS) -> discord.Embed:
+    """Root password - DM only, never in a channel."""
+    embed = discord.Embed(
+        title=f"{icon('key')}  Credentials · {vps.name}",
+        description=(
+            f"`{RULE}`\n"
+            f"**user** `root`\n"
+            f"**password** `{vps.root_pass}`\n"
+            f"`{RULE}`\n"
+            "-# this message is only in your DMs - never share it"
+        ),
+        color=COLOR_WARN,
+    )
+    embed.add_field(name="Prompt", value=f"`{vps.prompt}`", inline=True)
+    embed.add_field(name="OS", value=get_distro(vps.distro).label, inline=True)
+    return _brand(embed)
+
+
+class VPSPickerView(discord.ui.View):
+    """Pick one of several machines - a member may own as many as they like."""
+
+    def __init__(
+        self, vps_list: list[VPS], *, author_id: int, timeout: float = 120
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.author_id = author_id
+        self.choice: str | None = None
+        options = [
+            discord.SelectOption(
+                label=vps.name[:100],
+                value=vps.name,
+                description=f"{plan_line(vps)} · {distro_label(vps.distro)}"[:100],
+                emoji=icon("suspended") if vps.is_suspended else icon("running"),
+            )
+            for vps in vps_list[:25]
+        ]
+        select = discord.ui.Select(placeholder="Choose a machine…", options=options, row=0)
+        select.callback = self._pick
+        self.add_item(select)
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id:
+            await interaction.response.send_message(
+                "This menu isn't yours - run the command yourself.", ephemeral=True
+            )
+            return False
+        return True
+
+    async def _pick(self, interaction: discord.Interaction) -> None:
+        self.choice = interaction.data["values"][0]  # type: ignore[index]
+        self.stop()
+        await interaction.response.edit_message(view=None)
+
+
 class ConfirmView(discord.ui.View):
     """Yes/no guard for destructive actions."""
 
@@ -909,11 +1030,13 @@ class DeployAnimator:
         *,
         node_label: str = "Main",
         distro_key: str | None = None,
+        action: str = "Deploying",
     ) -> None:
         self.message = message
         self.vps = vps
         self.node_label = node_label
         self.distro_key = distro_key
+        self.action = action
         self.step = "queued"
         self.percent = 3
         self._frame = 0
@@ -935,6 +1058,7 @@ class DeployAnimator:
             frame=self._frame,
             node_label=self.node_label,
             distro_key=self.distro_key,
+            action=self.action,
         )
 
     async def _loop(self) -> None:
@@ -982,18 +1106,22 @@ __all__ = [
     "DeployAnimator",
     "ManageView",
     "RULE",
+    "VPSPickerView",
     "create_prompt_embed",
     "delete_summary",
     "deploy_embed",
     "duration_text",
     "error_embed",
     "info_embed",
+    "machine_list_embed",
     "ok_embed",
+    "password_embed",
     "plan_line",
     "progress_bar",
     "qemu_suspended_embed",
     "ram_text",
     "sessions_embed",
+    "spec_change_embed",
     "set_brand_icon",
     "state_style",
     "stats_block",

@@ -63,25 +63,110 @@ SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
 MARK_RE = re.compile(r"^MIRACLE_([A-Z0-9_]+)=(.*)$", re.MULTILINE)
 
 # Installs sshx inside the guest.  Idempotent: safe to run on every boot.
+#
+# Three chances are tried, because a fresh guest often has no `curl` yet and
+# the network can still be settling right after boot:
+#   1. the official installer (`curl https://sshx.io/get | sh`),
+#   2. the same installer again after a pause,
+#   3. the release binary downloaded straight from GitHub.
+# Every step is logged, and the log tail is echoed on failure so the bot can
+# tell the owner *why* it failed instead of "sshx is missing".
 SSHX_INSTALL = r"""
 export DEBIAN_FRONTEND=noninteractive
-if command -v sshx >/dev/null 2>&1; then
+export PATH="$PATH:/usr/local/bin:/usr/bin:/root/.local/bin:/bin"
+LOG=/tmp/miracle-sshx-install.log
+: > "$LOG" 2>/dev/null || true
+
+have_sshx() {
+  command -v sshx >/dev/null 2>&1 && return 0
+  [ -x /root/.local/bin/sshx ] && return 0
+  return 1
+}
+
+if have_sshx; then
+  if [ ! -x /usr/local/bin/sshx ] && [ -x /root/.local/bin/sshx ]; then
+    ln -sf /root/.local/bin/sshx /usr/local/bin/sshx 2>/dev/null || true
+  fi
   echo MIRACLE_SSHX=already-installed
+  echo MIRACLE_SSHX_BIN=$(command -v sshx 2>/dev/null || echo /root/.local/bin/sshx)
   exit 0
 fi
-if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
-  (apt-get update -qq && apt-get install -y -qq curl ca-certificates) >/dev/null 2>&1 || true
+
+# ---- 1. a downloader is required -------------------------------------------
+i=0
+while [ "$i" -lt 3 ]; do
+  command -v curl >/dev/null 2>&1 && break
+  command -v wget >/dev/null 2>&1 && break
+  if command -v apt-get >/dev/null 2>&1; then
+    (apt-get update -qq && apt-get install -y -qq curl ca-certificates tar gzip xz-utils) >>"$LOG" 2>&1
+  elif command -v dnf >/dev/null 2>&1; then
+    (dnf install -y -q curl ca-certificates tar gzip xz) >>"$LOG" 2>&1
+  elif command -v yum >/dev/null 2>&1; then
+    (yum install -y -q curl ca-certificates tar gzip xz) >>"$LOG" 2>&1
+  elif command -v apk >/dev/null 2>&1; then
+    (apk add --no-cache curl ca-certificates tar gzip xz) >>"$LOG" 2>&1
+  fi
+  i=$((i + 1))
+  sleep 5
+done
+
+download() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 3 --max-time 180 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 180 -O "$2" "$1"
+  else
+    return 1
+  fi
+}
+
+# ---- 2. the official installer, twice --------------------------------------
+i=0
+while [ "$i" -lt 2 ]; do
+  have_sshx && break
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --retry 2 --max-time 120 https://sshx.io/get 2>>"$LOG" | sh >>"$LOG" 2>&1
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q -T 120 -O - https://sshx.io/get 2>>"$LOG" | sh >>"$LOG" 2>&1
+  fi
+  have_sshx && break
+  i=$((i + 1))
+  sleep 6
+done
+
+# ---- 3. the release binary straight from GitHub ----------------------------
+if ! have_sshx; then
+  MACHINE=$(uname -m 2>/dev/null || echo x86_64)
+  case "$MACHINE" in
+    aarch64|arm64) ARCH=aarch64 ;;
+    *) ARCH=x86_64 ;;
+  esac
+  for TAG in latest/download v0.2.7/download v0.2.6/download; do
+    URL="https://github.com/ekzhang/sshx/releases/$TAG/sshx-$ARCH-unknown-linux-musl.tar.gz"
+    if download "$URL" /tmp/sshx-release.tar.gz >>"$LOG" 2>&1; then
+      rm -rf /tmp/sshx-extract
+      mkdir -p /tmp/sshx-extract
+      (tar -xzf /tmp/sshx-release.tar.gz -C /tmp/sshx-extract 2>>"$LOG" \
+        || tar -xf /tmp/sshx-release.tar.gz -C /tmp/sshx-extract 2>>"$LOG") || true
+      BIN=$(find /tmp/sshx-extract -type f -name sshx 2>/dev/null | head -n 1)
+      if [ -n "$BIN" ]; then
+        cp "$BIN" /usr/local/bin/sshx 2>>"$LOG" && chmod 0755 /usr/local/bin/sshx
+      fi
+      have_sshx && break
+    fi
+  done
 fi
-if command -v curl >/dev/null 2>&1; then
-  curl -sSfL https://sshx.io/get | sh >/dev/null 2>&1 || true
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO- https://sshx.io/get | sh >/dev/null 2>&1 || true
-fi
-command -v sshx >/dev/null 2>&1 || [ -x /root/.local/bin/sshx ] && PATH="$PATH:/root/.local/bin"
-if command -v sshx >/dev/null 2>&1; then
+
+have_sshx || [ -x /usr/local/bin/sshx ]
+export PATH="$PATH:/usr/local/bin:/root/.local/bin"
+if have_sshx; then
   echo MIRACLE_SSHX=installed
+  echo MIRACLE_SSHX_BIN=$(command -v sshx 2>/dev/null || echo /usr/local/bin/sshx)
 else
   echo MIRACLE_SSHX_ERROR=install-failed
+  echo MIRACLE_SSHX_LOG_START
+  tail -n 14 "$LOG" 2>/dev/null
+  echo MIRACLE_SSHX_LOG_END
 fi
 """
 
@@ -89,9 +174,14 @@ fi
 # sessions that are already open, so a machine can hold many at once.
 SSHX_START = r"""
 export DEBIAN_FRONTEND=noninteractive
-export PATH="$PATH:/root/.local/bin:/usr/local/bin"
+export PATH="$PATH:/usr/local/bin:/root/.local/bin:/usr/bin"
 SID=__SID__
 LOG=/tmp/miracle-sshx-$SID.log
+if ! command -v sshx >/dev/null 2>&1; then
+  if [ -x /usr/local/bin/sshx ]; then
+    ln -sf /usr/local/bin/sshx /root/.local/bin/sshx 2>/dev/null || true
+  fi
+fi
 if ! command -v sshx >/dev/null 2>&1; then
   echo MIRACLE_SSHX_ERROR=not-installed
   exit 0
@@ -176,11 +266,10 @@ for b in qemu-system-x86_64 qemu-system-aarch64 qemu-system-i386 qemu-system-com
     FOUND="$b"
   fi
 done
-if [ -z "$FOUND" ] && command -v pgrep >/dev/null 2>&1; then
-  if pgrep -f "qemu-system" >/dev/null 2>&1; then
-    FOUND="running qemu-system process"
-  fi
-fi
+# Deliberately NOT `pgrep -f qemu-system`: the machine itself is booted by a
+# qemu-system process, so a process scan on the wrong side of the SSH would
+# flag the hypervisor that is *creating* the VPS.  Installed packages and
+# binaries in PATH are what the policy is about.
 echo "MIRACLE_QEMU=$FOUND"
 """
 
@@ -775,11 +864,33 @@ echo MIRACLE_HOSTNAME=$(hostname)
 
     # ------------------------------------------------------------------ sshx
     async def install_sshx(self, vps: VPS) -> bool:
+        ok, _ = await self.ensure_sshx(vps)
+        return ok
+
+    async def ensure_sshx(self, vps: VPS) -> tuple[bool, str]:
+        """Install sshx inside the guest and report what happened.
+
+        Returns ``(installed, detail)``.  ``detail`` is the binary path on
+        success, and the tail of the installer log on failure - so the owner
+        gets a real reason instead of "sshx is missing".
+        """
+        return await asyncio.to_thread(self._install_sshx_sync, vps)
+
+    def _install_sshx_sync(self, vps: VPS) -> tuple[bool, str]:
         try:
-            output = await self.exec_guest(vps, SSHX_INSTALL, timeout=420)
-        except VPSRuntimeError:
-            return False
-        return "MIRACLE_SSHX=installed" in output or "MIRACLE_SSHX=already-installed" in output
+            output = self._exec_guest(vps, SSHX_INSTALL, timeout=600)
+        except VPSRuntimeError as exc:
+            return False, str(exc)
+        marks = self._marks(output)
+        status = marks.get("SSHX", "")
+        if status in {"installed", "already-installed"}:
+            return True, marks.get("SSHX_BIN", "sshx")
+        detail = output
+        if "MIRACLE_SSHX_LOG_START" in output:
+            detail = output.split("MIRACLE_SSHX_LOG_START", 1)[1]
+            detail = detail.split("MIRACLE_SSHX_LOG_END", 1)[0]
+        lines = [line for line in detail.strip().splitlines() if line.strip()]
+        return False, "\n".join(lines[-12:]) or "the installer printed nothing"
 
     async def start_session(
         self, vps: VPS, *, opened_by: int = 0, timeout: float = 300.0
@@ -810,10 +921,20 @@ echo MIRACLE_HOSTNAME=$(hostname)
         text = self._exec_guest(vps, script, timeout=timeout)
         marks = self._marks(text)
         if marks.get("SSHX_ERROR") == "not-installed":
-            raise VPSRuntimeError(
-                "sshx is not installed in this guest yet. It installs automatically on "
-                "boot - run `>repair @user`, then try again."
-            )
+            # The boot-time install did not finish (no network yet, or the
+            # image had no curl).  Do it now, once, and retry the session -
+            # that is what makes the first terminal work even after a bad boot.
+            log.info("sshx missing on %s - installing on demand", vps.name)
+            ok, detail = self._install_sshx_sync(vps)
+            if not ok:
+                raise VPSRuntimeError(
+                    "sshx could not be installed inside this machine.\n"
+                    f"```{(detail or 'no output')[:700]}```\n"
+                    "Run `>repair` to try again, or check that the machine can reach "
+                    "sshx.io and github.com."
+                )
+            text = self._exec_guest(vps, script, timeout=timeout)
+            marks = self._marks(text)
         match = SSHX_URL_RE.search(text)
         if not match:
             detail = marks.get("SSHX_ERROR") or text

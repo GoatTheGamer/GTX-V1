@@ -20,7 +20,7 @@ from core.utils import parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 7
+SCHEMA_VERSION = 8
 
 STATE_RUNNING = "running"
 STATE_SUSPENDED = "suspended"
@@ -87,6 +87,7 @@ class VPS:
     sessions: list[Session] = field(default_factory=list)
     guest_os: str = ""
     qemu_flagged_at: str | None = None
+    qemu_skip_until: str | None = None  # guard stays quiet until this moment
     runner_up: str = ""  # next image to try when the current one will not boot
 
     # ------------------------------------------------------------ timestamps
@@ -215,7 +216,17 @@ class Store:
         return list(self._vps.values())
 
     def vps_for(self, owner_id: int) -> VPS | None:
-        return next((vps for vps in self._vps.values() if vps.owner_id == owner_id), None)
+        """The newest machine of one owner (a member may own several)."""
+        mine = self.vps_all_for(owner_id)
+        return mine[-1] if mine else None
+
+    def vps_all_for(self, owner_id: int) -> list[VPS]:
+        """Every machine one member owns, oldest first."""
+        mine = [vps for vps in self._vps.values() if vps.owner_id == int(owner_id)]
+        return sorted(mine, key=lambda item: item.created_at or "")
+
+    def owned_count(self, owner_id: int) -> int:
+        return len(self.vps_all_for(owner_id))
 
     def by_container(self, container: str) -> VPS | None:
         return next((vps for vps in self._vps.values() if vps.container == container), None)

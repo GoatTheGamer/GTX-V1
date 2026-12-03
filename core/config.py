@@ -140,6 +140,8 @@ class Settings:
     sshx_max_sessions: int  # 0 = unlimited
     qemu_guard: bool
     qemu_interval: int
+    qemu_grace: int  # seconds after a boot before the qemu guard looks
+    max_vps_per_user: int  # 0 = unlimited
     stats_refresh: int
     images: dict[str, str] = field(default_factory=dict)
 
@@ -194,6 +196,12 @@ class Settings:
             sshx_max_sessions=max(0, _env_int("SSHX_MAX_SESSIONS", 0)),
             qemu_guard=_env_bool("QEMU_GUARD", True),
             qemu_interval=max(30, _env_int("QEMU_INTERVAL", 90)),
+            # A freshly deployed machine is *built* by QEMU inside its own
+            # container: scanning it while it boots would flag the hypervisor
+            # that is creating it.  The guard stays quiet for this long after
+            # every boot, then starts looking inside the guest.
+            qemu_grace=max(60, _env_int("QEMU_GRACE", 120)),
+            max_vps_per_user=max(0, _env_int("MAX_VPS_PER_USER", 0)),
             stats_refresh=max(0, _env_int("STATS_REFRESH", 0)),
             images=images,
         )
