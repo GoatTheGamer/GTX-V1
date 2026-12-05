@@ -93,7 +93,9 @@ class General(commands.Cog):
                 f"`{prefix}reinstall @user` - wipe and rebuild\n"
                 f"`{prefix}delete vps @user|name|all` - delete machines\n"
                 f"`{prefix}vpslist` - the whole fleet\n"
-                f"`{prefix}nodes` - nodes and their Docker version"
+                f"`{prefix}nodes` - nodes and their Docker version\n"
+                f"`{prefix}logs [all]` - one machine's output, or the main log + fleet\n"
+                f"`{prefix}doctor` - self-check before blaming the code"
             ),
             inline=False,
         )

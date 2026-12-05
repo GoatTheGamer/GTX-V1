@@ -20,7 +20,7 @@ log = logging.getLogger("miracle.emoji")
 _ICONS: dict[str, str] = {
     "ok": "\u2705",          # white heavy check mark
     "error": "\u274c",       # cross mark
-    "warn": "\u26a0",        # warning sign
+    "warn": "\u2757",        # heavy exclamation (emoji presentation by default)
     "running": "\U0001f7e2",  # green circle
     "suspended": "\U0001f7e1",  # yellow circle
     "off": "\U0001f534",     # red circle
@@ -47,11 +47,11 @@ _ICONS: dict[str, str] = {
     "star": "\u2b50",
     "lock": "\U0001f512",
     "unlock": "\U0001f513",
-    "shield": "\U0001f6e1",   # shield (text presentation, still valid)
+    "shield": "\U0001f512",   # lock (shield has no emoji presentation)
     "plus": "\u2795",
     "minus": "\u2796",
     "fire": "\U0001f525",
-    "gear": "\u2699",
+    "gear": "\U0001f527",     # wrench (gear is text presentation)
     "clock": "\U0001f550",
     "link": "\U0001f517",
     "dot": "\u2022",
@@ -59,6 +59,20 @@ _ICONS: dict[str, str] = {
 
 # Characters that must never appear inside an icon.
 _BANNED = "\ufe0f\ufe0e\u200d\u20e3"
+
+# Codepoints Discord renders as a flat monochrome glyph (text presentation).
+# They are legal, but they look broken next to the colour emoji, so `check()`
+# reports them and the table above avoids them.
+_TEXT_PRESENTATION = {
+    0x2699,  # gear
+    0x26A0,  # warning sign
+    0x1F6E1,  # shield
+    0x2702,  # scissors
+    0x2764,  # heart
+    0x2620,  # skull and crossbones
+    0x2639,  # frowning face
+    0x2665,  # black heart suit
+}
 
 
 def icon(name: str, default: str = "") -> str:
@@ -80,6 +94,10 @@ def check() -> list[str]:
             problems.append(f"{name}: contains a variation selector or joiner")
         if 0xE000 <= ord(value) <= 0xF8FF:
             problems.append(f"{name}: private-use codepoint (custom emoji are not allowed)")
+        if ord(value) in _TEXT_PRESENTATION:
+            problems.append(
+                f"{name}: text presentation (U+{ord(value):04X}) - it would show as a flat glyph"
+            )
     for problem in problems:
         log.warning("Emoji problem - %s", problem)
     return problems

@@ -169,7 +169,7 @@ class Settings:
 
         ram = _env_int("VPS_RAM", 8 * 1024)  # megabytes
         cores = _env_int("VPS_CPUS", 4)
-        disk = _env_int("VPS_DISK", 80)  # gigabytes
+        disk = _env_int("VPS_DISK", 150)  # gigabytes
         if min(ram, cores, disk) <= 0:
             raise RuntimeError("VPS_RAM, VPS_CPUS and VPS_DISK must be greater than zero.")
 

@@ -1,3 +1,7 @@
+# Miracle VM1 - runtime dependencies
+# Installed automatically by scripts/install.sh into .venv
+
 discord.py>=2.4,<3
+aiohttp>=3.9,<4
 python-dotenv>=1.0,<2
 paramiko>=3.4,<4

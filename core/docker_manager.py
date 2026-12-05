@@ -59,7 +59,7 @@ STATUS_MAP = {
     "missing": "stopped",
 }
 
-SSHX_URL_RE = re.compile(r"https://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
+SSHX_URL_RE = re.compile(r"https?://sshx\.io/s/[A-Za-z0-9]+(?:#[A-Za-z0-9]+)?")
 MARK_RE = re.compile(r"^MIRACLE_([A-Z0-9_]+)=(.*)$", re.MULTILINE)
 
 # Installs sshx inside the guest.  Idempotent: safe to run on every boot.
@@ -172,35 +172,62 @@ fi
 
 # Starts ONE session and prints its link plus its pid.  It never touches
 # sessions that are already open, so a machine can hold many at once.
+#
+# Each session runs in its *own process group* (setsid), with its own log and
+# its own binary path.  Killing one session therefore cannot take the others
+# down, which is what used to make the second terminal close the first.
 SSHX_START = r"""
 export DEBIAN_FRONTEND=noninteractive
-export PATH="$PATH:/usr/local/bin:/root/.local/bin:/usr/bin"
+export PATH="$PATH:/usr/local/bin:/root/.local/bin:/usr/bin:/bin"
+export TERM="${TERM:-xterm-256color}"
 SID=__SID__
 LOG=/tmp/miracle-sshx-$SID.log
-if ! command -v sshx >/dev/null 2>&1; then
-  if [ -x /usr/local/bin/sshx ]; then
-    ln -sf /usr/local/bin/sshx /root/.local/bin/sshx 2>/dev/null || true
+rm -f "$LOG" 2>/dev/null || true
+
+SSHX_BIN=""
+for CAND in "$(command -v sshx 2>/dev/null)" /usr/local/bin/sshx /root/.local/bin/sshx; do
+  if [ -n "$CAND" ] && [ -x "$CAND" ]; then
+    SSHX_BIN="$CAND"
+    break
   fi
-fi
-if ! command -v sshx >/dev/null 2>&1; then
+done
+if [ -z "$SSHX_BIN" ]; then
   echo MIRACLE_SSHX_ERROR=not-installed
   exit 0
 fi
-rm -f "$LOG"
-setsid nohup sshx > "$LOG" 2>&1 < /dev/null &
+
+if command -v setsid >/dev/null 2>&1; then
+  setsid "$SSHX_BIN" > "$LOG" 2>&1 < /dev/null &
+else
+  nohup "$SSHX_BIN" > "$LOG" 2>&1 < /dev/null &
+fi
 PID=$!
 echo MIRACLE_PID=$PID
+
+# Wait for the link.  A slow link is not a failure: the bot reads the log once
+# more before it gives up.
 i=0
-while [ "$i" -lt 25 ]; do
-  sleep 1
-  if grep -q 'https://sshx.io/s/' "$LOG" 2>/dev/null; then
+while [ "$i" -lt 45 ]; do
+  if grep -qa 'sshx\.io/s/' "$LOG" 2>/dev/null; then
     break
   fi
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 1
   i=$((i + 1))
 done
-cat "$LOG" 2>/dev/null
+
+if kill -0 "$PID" 2>/dev/null; then
+  echo MIRACLE_ALIVE=1
+else
+  echo MIRACLE_ALIVE=0
+fi
+grep -a 'sshx\.io/s/' "$LOG" 2>/dev/null | head -n 2
+if ! grep -qa 'sshx\.io/s/' "$LOG" 2>/dev/null; then
+  tail -n 12 "$LOG" 2>/dev/null
+fi
 echo
 echo MIRACLE_SESSION=$SID
+echo MIRACLE_LOG=$LOG
 """
 
 # Live numbers from *inside* the VM.
@@ -1033,6 +1060,22 @@ echo MIRACLE_HOSTNAME=$(hostname)
             marks = self._marks(text)
         match = SSHX_URL_RE.search(text)
         if not match:
+            # The session may simply be slower than the wait loop.  Read its
+            # own log once more (a few seconds later) before failing - this is
+            # what makes the 2nd, 3rd ... terminal reliable.
+            session_log = marks.get("LOG", f"/tmp/miracle-sshx-{session_id}.log")
+            try:
+                late = self._exec_guest(
+                    vps,
+                    f"sleep 5; cat '{session_log}' 2>/dev/null | tail -n 40",
+                    timeout=60,
+                )
+            except VPSRuntimeError:
+                late = ""
+            match = SSHX_URL_RE.search(late)
+            if match:
+                text = late
+        if not match:
             detail = marks.get("SSHX_ERROR") or text
             raise VPSRuntimeError(
                 "sshx did not publish a link.\n"
@@ -1048,9 +1091,13 @@ echo MIRACLE_HOSTNAME=$(hostname)
             return False
 
         def _run() -> bool:
+            # `-PID` checks the whole process group: sessions are started with
+            # setsid, so both the leader and any child count as alive.
             try:
                 text = self._exec_guest(
-                    vps, f"kill -0 {int(pid)} 2>/dev/null && echo MIRACLE_ALIVE=1 || echo MIRACLE_ALIVE=0",
+                    vps,
+                    f"(kill -0 -{int(pid)} 2>/dev/null || kill -0 {int(pid)} 2>/dev/null) "
+                    "&& echo MIRACLE_ALIVE=1 || echo MIRACLE_ALIVE=0",
                     timeout=45,
                 )
             except VPSRuntimeError:
@@ -1064,11 +1111,15 @@ echo MIRACLE_HOSTNAME=$(hostname)
             return False
 
         def _run() -> bool:
+            # Only this session's process group is signalled - the other
+            # terminals on the machine keep running.
             try:
                 text = self._exec_guest(
                     vps,
-                    f"kill -TERM {int(pid)} 2>/dev/null; sleep 1; "
-                    f"kill -0 {int(pid)} 2>/dev/null && kill -9 {int(pid)} 2>/dev/null; "
+                    f"kill -TERM -{int(pid)} 2>/dev/null || kill -TERM {int(pid)} 2>/dev/null; "
+                    "sleep 1; "
+                    f"(kill -0 -{int(pid)} 2>/dev/null || kill -0 {int(pid)} 2>/dev/null) "
+                    f"&& (kill -9 -{int(pid)} 2>/dev/null || kill -9 {int(pid)} 2>/dev/null); "
                     "echo MIRACLE_KILLED=1",
                     timeout=60,
                 )

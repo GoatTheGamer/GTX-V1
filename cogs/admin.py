@@ -52,7 +52,9 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
             f"`{prefix}delete vps @user|name|all` - delete machines\n"
             f"`{prefix}stop [@user]` - power off, disk kept\n"
             f"`{prefix}vpslist` - every machine with live state\n"
-            f"`{prefix}logs [@user]` - last container output"
+            f"`{prefix}logs [@user]` - last container output\n"
+            f"`{prefix}logs all` - the main bot log + the whole fleet\n"
+            f"`{prefix}doctor` - self-check: docker, KVM, images, panel, nodes"
         ),
         inline=False,
     )
@@ -525,6 +527,62 @@ class Admin(commands.Cog):
             value=human_delta(discord.utils.utcnow() - self.bot.started_at),
             inline=True,
         )
+        await ctx.reply(embed=embed, mention_author=False)
+
+    # ----------------------------------------------------------------- doctor
+    @commands.command(name="doctor", aliases=["selfcheck", "checkup"])
+    @commands.guild_only()
+    @is_staff()
+    async def doctor(self, ctx: commands.Context) -> None:
+        """Every reason a deployment could fail, on one page."""
+        async with ctx.typing():
+            problems = await self.bot.docker.diagnose()
+            info = await self.bot.docker.info()
+            nodes = await self.bot.docker.node_report()
+            images = await self.bot.docker.image_status()
+
+        settings = self.bot.settings
+        ok, warn = icon("ok"), icon("warn")
+        built = sum(1 for value in images.values() if value)
+        lines = [
+            f"{ok if info['version'] != 'unavailable' else warn} Docker `{info['version']}`",
+            f"{ok if info['kvm'] else warn} /dev/kvm "
+            + ("available" if info["kvm"] else "missing - machines are very slow or do not boot"),
+            f"{ok if built else warn} official images built: **{built}/{len(images)}**"
+            + ("" if built else " (run `sudo ./scripts/build-images.sh`)"),
+            f"{ok if self.bot.panel.running else warn} web panel "
+            + ("listening" if self.bot.panel.running else "off (set PANEL_PASSWORD)"),
+            f"{ok} sshx sessions per machine: **unlimited**"
+            if not settings.sshx_max_sessions
+            else f"{warn} sshx sessions capped at **{settings.sshx_max_sessions}**",
+            f"{ok} default spec **{settings.spec_line}**",
+        ]
+        embed = info_embed(
+            f"{icon('brain')} Self-check",
+            f"Run this before blaming the code: it shows exactly what is missing.\n"
+            f"{RULE}\n" + "\n".join(lines),
+        )
+        if problems:
+            embed.add_field(
+                name="Engine problems",
+                value=truncate("\n".join(f"{warn} {line}" for line in problems), 1200),
+                inline=False,
+            )
+        else:
+            embed.add_field(name="Engine problems", value=f"{ok} none", inline=False)
+        embed.add_field(
+            name="Nodes",
+            value=truncate(
+                "\n".join(
+                    f"{icon('node')} `{row['name']}` · "
+                    + (f"docker `{row['version']}`" if row["online"] else "unreachable")
+                    for row in nodes
+                ),
+                800,
+            ),
+            inline=False,
+        )
+        embed.set_footer(text="fix what is red, then >create @user again")
         await ctx.reply(embed=embed, mention_author=False)
 
     # ----------------------------------------------------------------- images

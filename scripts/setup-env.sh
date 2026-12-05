@@ -99,7 +99,7 @@ ask SSH_PORT_BASE "First published port" "$(fallback SSH_PORT_BASE 22000)"
 # ---------------------------------------------------------------------------
 ask VPS_RAM "Default RAM per machine in MB (8192 = 8 GB)" "$(fallback VPS_RAM 8192)"
 ask VPS_CPUS "Default CPU cores per machine" "$(fallback VPS_CPUS 4)"
-ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 80)"
+ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 150)"
 ask MAX_VPS_PER_USER "Machines one member may own (0 = no limit)" \
     "$(fallback MAX_VPS_PER_USER 0)"
 

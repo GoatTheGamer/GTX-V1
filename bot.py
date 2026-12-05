@@ -124,6 +124,11 @@ class MiracleVM(commands.Bot):
 
     # ------------------------------------------------------------------ panel
     @property
+    def log_path(self):
+        """The file the bot logs to (`data/miracle.log`)."""
+        return self.settings.data_dir / "miracle.log"
+
+    @property
     def panel_url(self) -> str:
         """Public address of the web panel (PANEL_URL, else PUBLIC_HOST:port)."""
         settings = self.settings
@@ -216,6 +221,27 @@ def main() -> None:
 
     logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
     settings.data_dir.mkdir(parents=True, exist_ok=True)
+
+    # A real log file, so `>logs all` in Discord can show what the bot did even
+    # when it runs under systemd.  Rotated, so it can never fill the disk.
+    try:
+        from logging.handlers import RotatingFileHandler
+
+        handler = RotatingFileHandler(
+            settings.data_dir / "miracle.log",
+            maxBytes=2_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
+                datefmt="%Y-%m-%d %H:%M:%S",
+            )
+        )
+        logging.getLogger().addHandler(handler)
+    except OSError as exc:  # read-only data dir: keep logging to the console
+        log.warning("Could not open the log file: %s", exc)
 
     bot = MiracleVM(settings)
     try:

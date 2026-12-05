@@ -29,6 +29,7 @@ from core.store import (
     VPS,
 )
 from core.ui import (
+    RULE,
     ConfirmView,
     DeployAnimator,
     ManageView,
@@ -51,6 +52,7 @@ from core.ui import (
     warn_embed,
 )
 from core.utils import (
+    human_delta,
     iso,
     parse_cores,
     parse_disk_gb,
@@ -1295,22 +1297,71 @@ class VPSCog(commands.Cog):
         )
 
     # ------------------------------------------------------------------- logs
+    @staticmethod
+    def _tail(path, lines: int = 40) -> str:
+        """Last `lines` lines of a file, without reading all of it into memory."""
+        from collections import deque
+
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as handle:
+                return "".join(deque(handle, maxlen=lines)).strip()
+        except OSError:
+            return ""
+
     @commands.command(name="logs", aliases=["console"])
     @commands.guild_only()
     @is_staff()
     async def logs(self, ctx: commands.Context, target: Optional[str] = None) -> None:
-        """Show the last lines of a machine's container output."""
+        """A machine's output, or `>logs all` for the bot log and the whole fleet."""
+        raw = (target or "").strip().strip("`").lower()
+        if raw in {"all", "bot", "main", "engine", "fleet", "every"}:
+            await self._logs_all(ctx)
+            return
+
         vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
         tail = await self.bot.docker.logs(vps, 25)
+        if not tail:
+            tail = (
+                f"No container output yet. State: {vps.state} ({vps.last_state}).\n"
+                f"Try `{ctx.prefix}repair {vps.name}` if it never booted."
+            )
         await ctx.reply(
             embed=info_embed(
                 f"{icon('scroll')} {vps.name}",
-                f"```{truncate(tail.replace('`', ''), 1800) or 'no output yet'}```",
+                f"```{truncate(tail.replace('`', ''), 1800)}```",
             ),
             mention_author=False,
         )
+
+    async def _logs_all(self, ctx: commands.Context) -> None:
+        """The main bot log plus one line per machine - the whole picture."""
+        bot = self.bot
+        tail = await asyncio.to_thread(self._tail, bot.log_path, 35)
+        body = truncate(tail.replace("`", "'"), 1500) if tail else (
+            "No file log yet - the bot writes it to `data/miracle.log` at startup.\n"
+            "Until then the log is in the service journal: `journalctl -u miracle -n 80`."
+        )
+        embed = info_embed(
+            f"{icon('scroll')} Main log · {getattr(bot.user, 'name', 'Miracle VM1')}",
+            f"`docker {bot.engine_version}` · uptime {human_delta(discord.utils.utcnow() - bot.started_at)}\n"
+            f"{RULE}\n```{body}```",
+        )
+        fleet = bot.store.all()
+        if fleet:
+            lines = [
+                f"{icon('laptop')} `{vps.name}` · {vps.state} · "
+                f"{len(vps.live_sessions)} term(s) · {vps.last_state}"
+                for vps in fleet[:20]
+            ]
+            embed.add_field(
+                name="Fleet", value=truncate("\n".join(lines), 1000), inline=False
+            )
+        else:
+            embed.add_field(name="Fleet", value="Nothing deployed yet.", inline=False)
+        embed.set_footer(text="one machine: >logs <name> · everything: >logs all")
+        await ctx.reply(embed=embed, mention_author=False)
 
 
 async def setup(bot: commands.Bot) -> None:

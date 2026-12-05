@@ -4,7 +4,7 @@
 # Environment (set by the bot when it creates the container):
 #   RAM        megabytes of memory            (default 8192)
 #   CPU        virtual cores                  (default 4)
-#   DISK       gigabytes of disk              (default 80)
+#   DISK       gigabytes of disk              (default 150)
 #   ROOT_PASS  root password for SSH          (required)
 #   HOSTNAME   guest hostname                 (default miracle)
 #
@@ -14,7 +14,7 @@ set -eu
 
 RAM="${RAM:-8192}"
 CPU="${CPU:-4}"
-DISK="${DISK:-80}"
+DISK="${DISK:-150}"
 ROOT_PASS="${ROOT_PASS:-${ROOT_PASSWORD:-}}"
 GUEST_NAME="${HOSTNAME:-${MIRACLE_HOSTNAME:-miracle}}"
 BASE="/opt/miracle/base.qcow2"

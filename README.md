@@ -6,7 +6,7 @@ Debian / Ubuntu cloud image, so `free -h`, `df -h` and `neofetch` inside it
 report **that machine's** RAM, disk and CPU - never the host's.
 
 ```
-Default machine    8 GB RAM · 4 vCPU · 80 GB disk
+Default machine    8 GB RAM · 4 vCPU · 150 GB disk
 Resize             >spec 8 6 200      (disk kept)
 Machines           unlimited per member (MAX_VPS_PER_USER=0)
 Operating systems  Debian 13 · Debian 12 · Ubuntu 22.04 · Ubuntu 24.04
@@ -29,9 +29,10 @@ password, nodes), installs Docker and Python, builds the virtualenv, registers
 the `miracle` systemd service, starts the bot and shows its logs.
 
 Useful flags: `--keep-env` (reuse `.env`), `--no-service` (no systemd unit),
-`--help`.
+`--skip-images`, `--help`.
 
-Then build the official images once (needs a few GB of disk):
+The installer also builds the official OS images (the slowest step, a few GB of
+download). Rebuild or add them later with:
 
 ```sh
 sudo ./scripts/build-images.sh
@@ -109,6 +110,8 @@ Staff:
 | `delete vps @user\|name\|all` | delete machines (asks to confirm) |
 | `stop [@user]` | power off, disk kept |
 | `vpslist` / `nodes` / `stats` / `images` | fleet, nodes, engine, images |
+| `logs [@user\|name]` / `logs all` | one machine's output / the main log + fleet |
+| `doctor` | self-check: Docker, KVM, images, panel, nodes |
 | `renew @user <y\|n>` | auto-renew on/off |
 | `default hostname <name>` | hostname every new machine gets (`reset` to clear) |
 | `default` | show the current defaults |
@@ -126,7 +129,11 @@ A suspended machine disables terminal and statistics buttons and says
 `sshx` never kills the previous session. Each run starts its own process with
 its own log inside the guest and stores the link with the session id, so a
 machine can hold as many terminals as you open. `SSHX_MAX_SESSIONS=0` (default)
-means no limit; set a number to keep only the newest N.
+means no limit; set a number to keep only the newest N. Each session runs in its
+own process group, so closing one never touches the others.
+
+`>logs all` shows the bot's own log (`data/miracle.log`) plus a line per
+machine; `>doctor` lists anything that would stop a deployment from booting.
 
 sshx is installed inside the guest after every boot: the installer retries the
 package manager, then the official script, then downloads the release binary
