@@ -418,7 +418,7 @@ class VPSCog(commands.Cog):
             container=name,
             volume=f"{name}_data",
             image=settings.image_for(distro.key),
-            hostname=name,
+            hostname=self.bot.default_hostname() or name,
             created_at=iso(utcnow()),
             expires_at=iso(utcnow() + timedelta(days=settings.vps_ttl_days)),
             state=STATE_INSTALLING,
@@ -597,7 +597,7 @@ class VPSCog(commands.Cog):
             pass
 
     # ------------------------------------------------------------------ panel
-    @commands.command(name="manage", aliases=["panel", "control"])
+    @commands.command(name="manage", aliases=["control", "buttons"])
     @commands.guild_only()
     async def manage(self, ctx: commands.Context, target: Optional[str] = None) -> None:
         """Open the control panel (buttons for everything)."""
@@ -865,6 +865,51 @@ class VPSCog(commands.Cog):
             mention_author=False,
         )
 
+    # ------------------------------------------------------------- web panel
+    @commands.command(name="panel", aliases=["web", "dashboard"])
+    @commands.guild_only()
+    async def panel(self, ctx: commands.Context, target: Optional[str] = None) -> None:
+        """Have the web panel address sent to your DMs (never posted in chat)."""
+        vps = await self._resolve_vps(ctx, target)
+        if vps is None:
+            return
+        if not self.bot.settings.panel_enabled:
+            await ctx.reply(
+                embed=warn_embed(
+                    f"{icon('warn')} Panel is off",
+                    "Set `PANEL_PASSWORD` in `.env` and restart the bot to start the "
+                    "web panel, then run this again.",
+                ),
+                mention_author=False,
+            )
+            return
+        url = self.bot.panel_url
+        embed = info_embed(
+            f"{icon('laptop')} Web panel",
+            f"**{url}**\n"
+            f"Sign in with username `root` and the password of `{vps.name}` "
+            f"(`{ctx.prefix}password` sends it again).\n"
+            f"-# staff also have a panel account · the link is only sent here, never in chat",
+        )
+        try:
+            await ctx.author.send(embed=embed)
+        except (discord.Forbidden, discord.HTTPException):
+            await ctx.reply(
+                embed=warn_embed(
+                    f"{icon('lock')} Your DMs are closed",
+                    "Enable direct messages from this server, then run the command again.",
+                ),
+                mention_author=False,
+            )
+            return
+        await ctx.reply(
+            embed=ok_embed(
+                f"{icon('link')} Panel sent",
+                f"The panel address for `{vps.name}` is in your DMs.",
+            ),
+            mention_author=False,
+        )
+
     # -------------------------------------------------------------- terminals
     async def _new_session(
         self, ctx: commands.Context, vps: VPS, target: discord.abc.User
@@ -1091,7 +1136,6 @@ class VPSCog(commands.Cog):
         await self.bot.store.update(
             vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
         )
-        self.bot.arm_guard(vps.name)
         self.bot.schedule_recovery(vps.name)
         animator.set("live again - restoring its terminals", 100)
         await animator.stop(

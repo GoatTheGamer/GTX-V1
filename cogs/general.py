@@ -57,7 +57,7 @@ class General(commands.Cog):
                 f"{RULE}\n"
                 f"Prefix `{prefix}` · `<>` required · `[]` optional\n"
                 f"**Default machine:** {settings.spec_line} · change it with `spec`\n"
-                "-# Access is an sshx browser terminal - no SSH, no VNC.\n"
+                "-# Browser panel with a live console · sshx terminals · no SSH, no VNC.\n"
                 "-# Credentials and links are only ever sent by DM."
             ),
             color=COLOR_BRAND,
@@ -71,6 +71,7 @@ class General(commands.Cog):
                 f"`{prefix}info [@user|name]` - full details\n"
                 f"`{prefix}spec [ram] [core] [disk]` - resize it, disk kept\n"
                 f"`{prefix}password` - your root password, by DM only\n"
+                f"`{prefix}panel` - the web panel address + how to log in (DM)\n"
                 f"`{prefix}sshx [@user|name]` - open a NEW terminal (unlimited)\n"
                 f"`{prefix}sessions [@user|name]` - every terminal open\n"
                 f"`{prefix}endsession <id>` - close one terminal\n"
@@ -97,13 +98,20 @@ class General(commands.Cog):
             inline=False,
         )
         embed.add_field(
-            name=f"{icon('shield')} Two guards",
+            name=f"{icon('shield')} Protection & panel",
             value=(
                 f"{icon('shield')} **exit detector** - powering off from inside, a crash or a kill "
                 "freezes the machine instead of losing it.\n"
-                f"{icon('shield')} **qemu guard** - installing or running QEMU inside a machine "
-                "suspends it. It stays quiet for two minutes after every boot so "
-                "deployment itself is never mistaken for a nested hypervisor."
+                f"{icon('laptop')} **web panel** - log in with `root` and your machine's "
+                "password for a live console, stats and power buttons."
+            ),
+            inline=False,
+        )
+        embed.add_field(
+            name=f"{icon('gear')} Staff defaults",
+            value=(
+                f"`{prefix}default hostname <name>` - hostname for every new machine\n"
+                f"`{prefix}default` - show the current defaults"
             ),
             inline=False,
         )

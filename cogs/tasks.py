@@ -1,13 +1,8 @@
-"""Background work: the exit detector, the QEMU guard and renewals.
-
-Two protections, both ending in the same place - a frozen machine:
+"""Background work: the exit detector, the sshx retry loop and renewals.
 
 * **exit detector** - if a machine that should be running stops (somebody typed
   `poweroff`, the guest crashed, the container was killed), it is paused and
   marked suspended instead of being left dead.
-* **QEMU guard** - if QEMU is installed or running *inside* the guest (a nested
-  hypervisor would eat the machine's own CPU and RAM), the machine is paused
-  and staff are told.  Only QEMU is watched.
 
 Detection is precise: Docker restarts an `unless-stopped` container after an
 in-guest shutdown, which bumps `RestartCount`.  A jump in that counter is an
@@ -25,8 +20,8 @@ from discord.ext import commands, tasks
 
 from core.docker_manager import VPSRuntimeError
 from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
-from core.ui import error_embed, info_embed, qemu_suspended_embed, suspended_embed
-from core.utils import iso, parse_dt, utcnow
+from core.ui import error_embed, info_embed, suspended_embed
+from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle.tasks")
 
@@ -42,25 +37,20 @@ GRACE_SECONDS = 240
 
 
 class Protection(commands.Cog):
-    """Keeps expiry dates honest, watches for exits and for QEMU."""
+    """Keeps expiry dates honest and watches every machine for exits."""
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._notified: set[tuple[str, str]] = set()
-        self._qemu_seen_at: dict[str, float] = {}
         self._sshx_attempts: dict[str, float] = {}
         self.watch_loop.start()
         self.renew_loop.start()
         self.sshx_loop.start()
-        if self.bot.settings.qemu_guard:
-            self.qemu_loop.start()
 
     def cog_unload(self) -> None:
         self.watch_loop.cancel()
         self.renew_loop.cancel()
         self.sshx_loop.cancel()
-        if self.qemu_loop.is_running():
-            self.qemu_loop.cancel()
 
     # ------------------------------------------------------------ exit watch
     @tasks.loop(seconds=20)
@@ -128,67 +118,6 @@ class Protection(commands.Cog):
         )
         log.warning("Exit detected on %s (%s) - suspended", vps.name, reason)
         await self._alert(vps, suspended_embed(vps, reason), "exit detector triggered")
-
-    # ------------------------------------------------------------- qemu guard
-    @tasks.loop(seconds=90)
-    async def qemu_loop(self) -> None:
-        await self._qemu_tick()
-
-    @qemu_loop.before_loop
-    async def _wait_qemu(self) -> None:
-        while not self.bot.is_ready():
-            await asyncio.sleep(5)
-        self.qemu_loop.change_interval(seconds=self.bot.settings.qemu_interval)
-
-    @qemu_loop.error
-    async def _qemu_error(self, error: Exception) -> None:
-        log.error("QEMU guard crashed: %s", error, exc_info=error)
-
-    def _guard_sleeping(self, vps: VPS, now) -> bool:
-        """True while a machine is still inside its post-boot quiet window.
-
-        This is the fix for "it gets suspended while it is being deployed":
-        the deployment itself is QEMU running in the container, so the guard
-        must not look at a machine until `QEMU_GRACE` seconds after it booted
-        (or after it was resumed / resized).
-        """
-        until = parse_dt(vps.qemu_skip_until)
-        if until is None:
-            created = vps.created_dt()
-            if created is not None:
-                until = created + timedelta(seconds=self.bot.settings.qemu_grace)
-        return bool(until and now < until)
-
-    async def _qemu_tick(self) -> None:
-        now = utcnow()
-        for vps in self.bot.store.all():
-            if vps.state != STATE_RUNNING or vps.is_suspended:
-                continue
-            if self._guard_sleeping(vps, now):
-                continue
-            state = await self.bot.docker.probe(vps)
-            if state.status != "running":
-                continue
-            found = await self.bot.docker.qemu_check(vps)
-            if not found:
-                continue
-            await self._qemu_found(vps, found)
-
-    async def _qemu_found(self, vps: VPS, found: str) -> None:
-        await self.bot.store.update(
-            vps.name,
-            qemu_flagged_at=iso(utcnow()),
-            state=STATE_SUSPENDED,
-            suspend_reason=f"qemu detected inside the guest ({found})",
-            suspended_at=iso(utcnow()),
-            last_state="suspended",
-        )
-        try:
-            await self.bot.docker.suspend(vps)
-        except VPSRuntimeError:
-            log.warning("Could not freeze %s after the qemu guard fired", vps.name, exc_info=True)
-        log.warning("QEMU (%s) found inside %s - suspended", found, vps.name)
-        await self._alert(vps, qemu_suspended_embed(vps, found), "qemu guard triggered")
 
     async def _alert(self, vps: VPS, embed: discord.Embed, headline: str) -> None:
         try:

@@ -97,9 +97,9 @@ ask SSH_PORT_BASE "First published port" "$(fallback SSH_PORT_BASE 22000)"
 # Default machine specification (staff can pass a different size to `create`
 # and change it later with `spec`)
 # ---------------------------------------------------------------------------
-ask VPS_RAM "Default RAM per machine in MB (6144 = 6 GB)" "$(fallback VPS_RAM 6144)"
+ask VPS_RAM "Default RAM per machine in MB (8192 = 8 GB)" "$(fallback VPS_RAM 8192)"
 ask VPS_CPUS "Default CPU cores per machine" "$(fallback VPS_CPUS 4)"
-ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 150)"
+ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 80)"
 ask MAX_VPS_PER_USER "Machines one member may own (0 = no limit)" \
     "$(fallback MAX_VPS_PER_USER 0)"
 
@@ -143,15 +143,28 @@ done
 IFS=$OLD_IFS
 
 # ---------------------------------------------------------------------------
-# Guards and terminals
+# Terminals
 # ---------------------------------------------------------------------------
-ask QEMU_GUARD "Suspend a machine when QEMU is installed inside it (true/false)" \
-    "$(fallback QEMU_GUARD true)"
-ask QEMU_INTERVAL "Seconds between QEMU checks" "$(fallback QEMU_INTERVAL 90)"
-ask QEMU_GRACE "Quiet seconds after a boot before QEMU is checked (so deployment is never flagged)" \
-    "$(fallback QEMU_GRACE 120)"
 ask SSHX_MAX_SESSIONS "Max sshx terminals per machine (0 = unlimited)" \
     "$(fallback SSHX_MAX_SESSIONS 0)"
+
+# ---------------------------------------------------------------------------
+# Web panel: browser dashboard + live console.  Turn it off with PANEL_ENABLED.
+# ---------------------------------------------------------------------------
+generate_password() {
+    LC_ALL=C tr -dc 'A-Za-z0-9' < /dev/urandom 2>/dev/null | head -c 18 || true
+}
+
+ask PANEL_ENABLED "Start the web panel (true/false)" "$(fallback PANEL_ENABLED true)"
+ask PANEL_PORT "Web panel port" "$(fallback PANEL_PORT 8080)"
+ask PANEL_USERNAME "Web panel staff username" "$(fallback PANEL_USERNAME admin)"
+PANEL_PASSWORD=$(existing PANEL_PASSWORD)
+if [ -z "$PANEL_PASSWORD" ]; then
+    ask PANEL_PASSWORD "Web panel staff password (Enter = generate one)" ""
+    [ -n "$PANEL_PASSWORD" ] || PANEL_PASSWORD=$(generate_password)
+fi
+ask PANEL_URL "Public panel URL (optional, Enter = http://PUBLIC_HOST:PANEL_PORT)" \
+    "$(existing PANEL_URL)"
 
 # ---------------------------------------------------------------------------
 # Optional extras
@@ -185,9 +198,16 @@ WATCH_INTERVAL=20
 SUSPEND_ON_EXIT=true
 SSHX_AUTO_INSTALL=true
 SSHX_MAX_SESSIONS=$SSHX_MAX_SESSIONS
-QEMU_GUARD=$QEMU_GUARD
-QEMU_INTERVAL=$QEMU_INTERVAL
-QEMU_GRACE=$QEMU_GRACE
+
+# Web panel (browser dashboard + live console). Log in with root and a
+# machine's password, or with this staff account.
+PANEL_ENABLED=$PANEL_ENABLED
+PANEL_HOST=0.0.0.0
+PANEL_PORT=$PANEL_PORT
+PANEL_USERNAME=$PANEL_USERNAME
+PANEL_PASSWORD=$PANEL_PASSWORD
+PANEL_URL=$PANEL_URL
+
 CONTAINER_PREFIX=MIRACLE
 RESTART_POLICY=unless-stopped
 VPS_TTL_DAYS=30
@@ -213,7 +233,9 @@ printf '   machines   %s MB RAM / %s vCPU / %s GB disk (limit per member: %s)\n'
     "$VPS_RAM" "$VPS_CPUS" "$VPS_DISK" "$MAX_VPS_PER_USER"
 printf '   default OS %s\n' "$DEFAULT_DISTRO"
 printf '   nodes      %s\n' "$NODES"
-printf '   qemu guard %s\n\n' "$QEMU_GUARD"
+printf '   panel      %s (port %s, user %s)\n' "$PANEL_ENABLED" "$PANEL_PORT" "$PANEL_USERNAME"
+printf '   panel pass %s\n\n' "$PANEL_PASSWORD"
+printf '   panel url  http://%s:%s\n\n' "$PUBLIC_HOST" "$PANEL_PORT"
 
 if systemctl is-active --quiet miracle 2>/dev/null; then
     say "The miracle service is running - restarting it to load the new values"

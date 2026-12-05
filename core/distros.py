@@ -1,13 +1,15 @@
 """The operating systems the bot can deploy.
 
-Every image is a *QEMU-in-Docker* image from the `hopingboyz` collection: the
-container boots a real virtual machine, so inside the guest `free -h`, `df -h`
-and `neofetch` report the machine's own RAM, disk and CPU - never the host's.
+Images are built from the **official distribution cloud images**
+(cloud.debian.org / cloud-images.ubuntu.com) by `scripts/build-images.sh`, and
+carry the official QEMU guest agent + cloud-init setup so the container boots a
+real, unmodified virtual machine.  Inside the guest `free -h`, `df -h` and
+`neofetch` report the machine's own RAM, disk and CPU - never the host's.
 
-Each distro carries a **list** of candidate tags.  Docker Hub tags move around,
-so the bot tries them in order until one pulls *and* boots: a distro that used
-to fail on a renamed tag now heals itself.  Override the first candidate with
-`IMAGE_<DISTRO>=...` in `.env`.
+Each distro carries a **list** of candidate tags.  The official image comes
+first; if it has not been built yet the bot falls back to the older registry
+images, so an existing install keeps working.  Override the first candidate
+with `IMAGE_<DISTRO>=...` in `.env`.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ DISTROS: dict[str, Distro] = {
     "debian13": Distro(
         key="debian13",
         label="Debian 13",
-        candidates=("hopingboyz/debian13vm",),
+        candidates=("miracle/official-debian13", "hopingboyz/debian13vm"),
         brand_name="Debian",
         brand_version="13",
         release="Trixie",
@@ -52,6 +54,7 @@ DISTROS: dict[str, Distro] = {
         key="debian12",
         label="Debian 12",
         candidates=(
+            "miracle/official-debian12",
             "hopingboyz/debain12",
             "hopingboyz/debian12vm",
             "hopingboyz/debian12",
@@ -66,6 +69,7 @@ DISTROS: dict[str, Distro] = {
         key="ubuntu2204",
         label="Ubuntu 22.04 LTS",
         candidates=(
+            "miracle/official-ubuntu2204",
             "hopingboyz/ubuntu22.04",
             "hopingboyz/ubuntuvm22.04",
             "hopingboyz/ubuntu22",
@@ -80,6 +84,7 @@ DISTROS: dict[str, Distro] = {
         key="ubuntu2404",
         label="Ubuntu 24.04 LTS",
         candidates=(
+            "miracle/official-ubuntu2404",
             "hopingboyz/ubuntu",
             "hopingboyz/ubuntu24.04",
             "hopingboyz/ubuntuvm24.04",

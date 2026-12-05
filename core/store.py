@@ -20,7 +20,7 @@ from core.utils import parse_dt, utcnow
 
 log = logging.getLogger("miracle.store")
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 STATE_RUNNING = "running"
 STATE_SUSPENDED = "suspended"
@@ -86,8 +86,6 @@ class VPS:
     sshx_installed: bool = False
     sessions: list[Session] = field(default_factory=list)
     guest_os: str = ""
-    qemu_flagged_at: str | None = None
-    qemu_skip_until: str | None = None  # guard stays quiet until this moment
     runner_up: str = ""  # next image to try when the current one will not boot
 
     # ------------------------------------------------------------ timestamps
@@ -159,6 +157,7 @@ class Store:
         self._lock = asyncio.Lock()
         self._vps: dict[str, VPS] = {}
         self._admins: set[int] = set()
+        self._meta: dict[str, Any] = {}
 
     # ------------------------------------------------------------------ load
     async def load(self) -> None:
@@ -184,6 +183,8 @@ class Store:
                 continue
             self._vps[vps.name] = vps
         self._admins = {int(value) for value in data.get("admins", []) or [] if str(value).isdigit()}
+        meta = data.get("meta") or {}
+        self._meta = {str(key): value for key, value in meta.items()} if isinstance(meta, dict) else {}
         log.info("Loaded %d VM record(s) and %d admin(s)", len(self._vps), len(self._admins))
 
     async def save(self) -> None:
@@ -194,6 +195,7 @@ class Store:
         payload = {
             "version": SCHEMA_VERSION,
             "admins": sorted(self._admins),
+            "meta": self._meta,
             "vps": [vps.to_dict() for vps in self._vps.values()],
         }
 
@@ -241,6 +243,23 @@ class Store:
 
     def on_node(self, node: str) -> list[VPS]:
         return [vps for vps in self._vps.values() if (vps.node or "main") == node]
+
+    # --------------------------------------------------------------- meta
+    def meta_get(self, key: str, default: Any = None) -> Any:
+        return self._meta.get(key, default)
+
+    async def meta_set(self, key: str, value: Any) -> None:
+        async with self._lock:
+            if value is None:
+                self._meta.pop(key, None)
+            else:
+                self._meta[key] = value
+            await self._write_locked()
+
+    @property
+    def default_hostname(self) -> str:
+        """Hostname handed to new machines (set with `>default hostname`)."""
+        return str(self._meta.get("default_hostname") or "")
 
     def is_admin(self, user_id: int) -> bool:
         return int(user_id) in self._admins

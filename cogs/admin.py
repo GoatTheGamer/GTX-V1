@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import timedelta
 from typing import Optional
 
@@ -63,9 +64,16 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
     embed.add_field(
         name=f"{icon('shield')} Protection",
         value=(
-            f"`{prefix}staff qemu [@user]` - scan for QEMU inside a guest now\n"
             f"`{prefix}staff suspend @user` - freeze a machine immediately\n"
             f"`{prefix}staff resume @user` - unfreeze it"
+        ),
+        inline=False,
+    )
+    embed.add_field(
+        name=f"{icon('gear')} Defaults",
+        value=(
+            f"`{prefix}default hostname <name>` - hostname every new machine gets\n"
+            f"`{prefix}default hostname reset` - back to the generated name"
         ),
         inline=False,
     )
@@ -169,47 +177,6 @@ class Admin(commands.Cog):
                 mention_author=False,
             )
 
-    @staff_group.command(name="qemu")
-    @commands.guild_only()
-    @is_staff()
-    async def staff_qemu(self, ctx: commands.Context, member: Optional[discord.Member] = None) -> None:
-        """Scan a guest for QEMU right now and freeze it if it is there."""
-        targets = (
-            self.bot.store.vps_all_for(member.id) if member else self.bot.store.all()
-        )
-        if not targets:
-            await ctx.reply(
-                embed=info_embed("Nothing to scan", "No machines are deployed."), mention_author=False
-            )
-            return
-        async with ctx.typing():
-            hits: list[tuple[str, str]] = []
-            for item in targets:
-                if item.is_suspended:
-                    continue
-                found = await self.bot.docker.qemu_check(item)
-                if not found:
-                    continue
-                hits.append((item.name, found))
-                await self.bot.cogs["Protection"]._qemu_found(item, found)  # type: ignore[attr-defined]
-        if not hits:
-            await ctx.reply(
-                embed=ok_embed(
-                    f"{icon('ok')} No QEMU found",
-                    f"Scanned **{len(targets)}** machine(s) - nothing was suspended.",
-                ),
-                mention_author=False,
-            )
-            return
-        await ctx.reply(
-            embed=error_embed(
-                f"{icon('shield')} QEMU found",
-                "\n".join(f"- `{name}`: {found}" for name, found in hits)
-                + "\n\nThose machines were frozen and their owners were told.",
-            ),
-            mention_author=False,
-        )
-
     @staff_group.command(name="suspend")
     @commands.guild_only()
     @is_staff()
@@ -268,7 +235,6 @@ class Admin(commands.Cog):
             await self.bot.store.update(
                 vps.name, state="running", suspend_reason="", suspended_at=None
             )
-            self.bot.arm_guard(vps.name)
             self.bot.schedule_recovery(vps.name)
             done.append(vps.name)
         lines = [f"{icon('running')} `{name}` running" for name in done]
@@ -540,8 +506,8 @@ class Admin(commands.Cog):
             name="Guards",
             value=(
                 f"exit detector **{'on' if self.bot.settings.suspend_on_exit else 'off'}**\n"
-                f"qemu guard **{'on' if self.bot.settings.qemu_guard else 'off'}**\n"
-                f"every **{self.bot.settings.watch_interval}s** / **{self.bot.settings.qemu_interval}s**"
+                f"web panel **{'on' if self.bot.panel.running else 'off'}**\n"
+                f"every **{self.bot.settings.watch_interval}s**"
             ),
             inline=True,
         )
@@ -581,6 +547,99 @@ class Admin(commands.Cog):
             f"{icon('puzzle')} Operating system images",
             truncate("\n".join(lines), 2000)
             + "\n\n-# pulled images show a check · the bot tries every candidate until one boots",
+        )
+        await ctx.reply(embed=embed, mention_author=False)
+
+
+    # --------------------------------------------------------------- defaults
+    @commands.group(name="default", aliases=["defaults"], invoke_without_command=True)
+    @commands.guild_only()
+    @is_staff()
+    async def default_group(self, ctx: commands.Context) -> None:
+        """Show what every new machine starts with."""
+        settings = self.bot.settings
+        host = self.bot.default_hostname() or "generated (MIRACLE123456)"
+        await ctx.reply(
+            embed=info_embed(
+                f"{icon('gear')} Defaults",
+                f"**Hostname** `{host}`\n"
+                f"**Spec** {settings.spec_line}\n"
+                f"**OS** {distro_label(settings.default_distro)}\n"
+                f"**Panel** `{self.bot.panel_url}`\n"
+                f"{RULE}\n"
+                f"`{ctx.prefix}default hostname <name>` - hostname for new machines\n"
+                f"`{ctx.prefix}default hostname reset` - go back to generated names",
+            ),
+            mention_author=False,
+        )
+
+    @default_group.command(name="hostname", aliases=["host", "name"])
+    @commands.guild_only()
+    @is_staff()
+    async def default_hostname(self, ctx: commands.Context, *, value: str = "") -> None:
+        """Set the hostname every new machine gets: `>default hostname vps-node`."""
+        raw = (value or "").strip().strip("`\"'")
+        if not raw:
+            await ctx.reply(
+                embed=info_embed(
+                    f"{icon('gear')} Default hostname",
+                    f"Current: `{self.bot.default_hostname() or 'generated'}`\n"
+                    f"Use `{ctx.prefix}default hostname vps-node` to change it, or "
+                    f"`{ctx.prefix}default hostname reset`.",
+                ),
+                mention_author=False,
+            )
+            return
+
+        if raw.lower() in {"reset", "clear", "none", "off", "auto", "default"}:
+            await self.bot.store.meta_set("default_hostname", None)
+            await ctx.reply(
+                embed=ok_embed(
+                    "Default hostname cleared",
+                    "New machines get their generated name again (`MIRACLE123456`).",
+                ),
+                mention_author=False,
+            )
+            return
+
+        name = raw.lower()
+        if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", name):
+            await ctx.reply(
+                embed=error_embed(
+                    "Invalid hostname",
+                    "Use letters, digits and dashes only (max 63 characters), "
+                    "for example `vps-node` or `debian01`.",
+                ),
+                mention_author=False,
+            )
+            return
+
+        await self.bot.store.meta_set("default_hostname", name)
+
+        # Apply it to the machines that already exist too, so "the default vps"
+        # really changes instead of only future ones.
+        renamed: list[str] = []
+        for vps in self.bot.store.all():
+            await self.bot.store.update(vps.name, hostname=name)
+            fresh = self.bot.store.get(vps.name) or vps
+            if fresh.state != "running" or fresh.is_suspended:
+                continue
+            try:
+                if await self.bot.docker.set_identity(fresh):
+                    renamed.append(fresh.name)
+                await self.bot.docker.install_banner(fresh)
+            except VPSRuntimeError:
+                log.info("Could not rename %s", fresh.name, exc_info=True)
+
+        embed = ok_embed(
+            f"{icon('ok')} Default hostname set",
+            f"New machines boot as **`{name}`**.\n"
+            + (
+                f"Renamed live: " + ", ".join(f"`{item}`" for item in renamed)
+                if renamed
+                else "No running machine needed a rename."
+            )
+            + f"\n-# prompt becomes `root@{name}:~#`",
         )
         await ctx.reply(embed=embed, mention_author=False)
 

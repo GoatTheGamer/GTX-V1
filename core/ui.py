@@ -286,7 +286,7 @@ def vps_manage_embed(
         value=(
             ("**suspended** - " + (vps.suspend_reason or "frozen") + "\n")
             if vps.is_suspended
-            else "exit detector **armed**\nqemu guard **armed**\n"
+            else "exit detector **armed**\nweb console **online**\n"
         )
         + f"caught **{vps.exit_events}** exit(s)",
         inline=True,
@@ -463,22 +463,6 @@ def suspended_embed(vps: VPS, reason: str, *, by_system: bool = True) -> discord
     return _brand(embed)
 
 
-def qemu_suspended_embed(vps: VPS, found: str) -> discord.Embed:
-    embed = suspended_embed(vps, f"QEMU detected inside the guest ({found})", by_system=True)
-    embed.title = f"{icon('shield')}  QEMU detected - machine suspended"
-    embed.add_field(
-        name="Why",
-        value=(
-            "Nested hypervisors are not allowed on these machines: QEMU inside a VPS eats "
-            "the CPU and RAM the machine was given.\n"
-            f"Found: `{found}`\n"
-            "Staff can remove it and resume the machine."
-        ),
-        inline=False,
-    )
-    return embed
-
-
 def deploy_embed(
     vps: VPS,
     *,
@@ -579,7 +563,7 @@ def create_prompt_embed(
     )
     embed.add_field(
         name=f"{icon('shield')} Protection",
-        value="exit detector **on**\nqemu guard **on**\nno SSH, no VNC",
+        value="exit detector **on**\nweb panel **on**\nno SSH command",
         inline=True,
     )
     embed.add_field(
@@ -810,7 +794,6 @@ class ManageView(discord.ui.View):
             await self.bot.store.update(
                 vps.name, state="running", suspend_reason="", suspended_at=None
             )
-            self.bot.arm_guard(vps.name)
             self.bot.schedule_recovery(vps.name)
             await interaction.followup.send(
                 f"{icon('running')} Machine running again.", ephemeral=True
@@ -1118,7 +1101,6 @@ __all__ = [
     "password_embed",
     "plan_line",
     "progress_bar",
-    "qemu_suspended_embed",
     "ram_text",
     "sessions_embed",
     "spec_change_embed",

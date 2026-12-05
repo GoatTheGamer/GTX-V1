@@ -240,38 +240,108 @@ echo "MIRACLE_OS=$OSNAME"
 echo "MIRACLE_PROCS=$PROCS"
 """
 
-# Refuses to let a machine become a nested hypervisor.  QEMU left in the guest
-# is the one thing that makes a VPS slower than the host it sits on.
-QEMU_PROBE = r"""
-FOUND=""
-for p in qemu-system-x86 qemu-system-common qemu-system-x86-64 qemu-utils qemu-system-gui qemu-system-arm; do
-  if command -v dpkg-query >/dev/null 2>&1; then
-    if dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed"; then
-      FOUND="$p"
-    fi
+
+def banner_install(hostname: str = "") -> str:
+    """Shell that installs the premium login banner inside the guest.
+
+    Three places get it: the login profile (`/etc/profile.d`), the shell rc
+    files (so every new terminal shows it) and a `clear` wrapper, so clearing
+    the screen paints the banner again instead of leaving an empty terminal.
+    """
+    title = hostname or "$(hostname)"
+    return r'''
+export PATH="$PATH:/usr/local/bin:/usr/bin"
+mkdir -p /usr/lib/miracle /etc/profile.d 2>/dev/null || true
+
+cat > /usr/lib/miracle/banner.sh <<'MIRACLE_BANNER'
+# MIRACLE VM1 - premium login banner
+MIRACLE_DEFAULT_HOST="__TITLE__"
+miracle_banner() {
+  if [ -z "${TERM:-}" ] || [ "${TERM:-}" = "dumb" ]; then
+    printf 'Miracle VM1 - host %s\n' "$(hostname 2>/dev/null || echo "$MIRACLE_DEFAULT_HOST")"
+    return 0
   fi
-  if command -v rpm >/dev/null 2>&1; then
-    if rpm -q "$p" >/dev/null 2>&1; then
-      FOUND="$p"
-    fi
-  fi
-  if command -v apk >/dev/null 2>&1; then
-    if apk info -e "$p" >/dev/null 2>&1; then
-      FOUND="$p"
-    fi
-  fi
+  HOSTNAME_NOW=$(hostname 2>/dev/null || echo "$MIRACLE_DEFAULT_HOST")
+  OS=$(sed -n 's/^PRETTY_NAME="\(.*\)"/\1/p' /etc/os-release 2>/dev/null | head -n 1)
+  [ -n "$OS" ] || OS="Linux"
+  CPU=$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+  RAM_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)
+  RAM_GB=$(awk -v k="${RAM_KB:-0}" 'BEGIN{printf "%d", (k/1048576)+0.5}')
+  [ "${RAM_GB:-0}" -gt 0 ] 2>/dev/null || RAM_GB=1
+  DISK_GB=$(df -Pk / 2>/dev/null | awk 'NR==2{printf "%d", ($2/1048576)+0.5}')
+  [ -n "$DISK_GB" ] || DISK_GB=0
+  UPTIME_S=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+  UPTIME_H=$(( ${UPTIME_S:-0} / 3600 ))
+  UPTIME_M=$(( (${UPTIME_S:-0} % 3600) / 60 ))
+  CYAN='\033[1;36m'
+  DIM='\033[2;37m'
+  GOLD='\033[1;33m'
+  RESET='\033[0m'
+  printf '%b' "\033[H\033[2J\033[3J"
+  printf '%s\n' ""
+  printf '%b' "$CYAN"
+  printf '%s\n' '  ███╗   ███╗██╗██████╗  █████╗  ██████╗██╗     ███████╗'
+  printf '%s\n' '  ████╗ ████║██║██╔══██╗██╔══██╗██╔════╝██║     ██╔════╝'
+  printf '%s\n' '  ██╔████╔██║██║██████╔╝███████║██║     ██║     █████╗  '
+  printf '%s\n' '  ██║╚██╔╝██║██║██╔══██╗██╔══██║██║     ██║     ██╔══╝  '
+  printf '%s\n' '  ██║ ╚═╝ ██║██║██║  ██║██║  ██║╚██████╗███████╗███████╗'
+  printf '%s\n' '  ╚═╝     ╚═╝╚═╝╚═╝  ╚═╝╚═╝  ╚═╝ ╚═════╝╚══════╝╚══════╝'
+  printf '%b' "$RESET"
+  printf '%b\n' "$DIM   ────────────────────────────────────────────────────────$RESET"
+  printf '%b\n' "   ${GOLD}host${RESET}     $HOSTNAME_NOW"
+  printf '%b\n' "   ${GOLD}system${RESET}   $OS"
+  printf '%b\n' "   ${GOLD}spec${RESET}     ${CPU} vCPU · ${RAM_GB} GB RAM · ${DISK_GB} GB disk"
+  printf '%b\n' "   ${GOLD}uptime${RESET}   ${UPTIME_H}h ${UPTIME_M}m"
+  printf '%b\n' "$DIM   ────────────────────────────────────────────────────────$RESET"
+  printf '%b\n' "$DIM   miracle vm1 · premium kvm · type 'clear' to redraw$RESET"
+  printf '%s\n' ""
+}
+MIRACLE_BANNER
+
+chmod 0644 /usr/lib/miracle/banner.sh 2>/dev/null || true
+
+cat > /etc/profile.d/00-miracle-banner.sh <<'MIRACLE_PROFILE'
+# MIRACLE VM1 - show the banner on every login / new terminal
+if [ -f /usr/lib/miracle/banner.sh ]; then
+  . /usr/lib/miracle/banner.sh
+  case $- in
+    *i*) miracle_banner ;;
+  esac
+fi
+MIRACLE_PROFILE
+chmod 0644 /etc/profile.d/00-miracle-banner.sh 2>/dev/null || true
+
+cat > /usr/local/bin/miracle-banner <<'MIRACLE_BIN'
+#!/bin/sh
+[ -f /usr/lib/miracle/banner.sh ] && . /usr/lib/miracle/banner.sh && miracle_banner
+MIRACLE_BIN
+chmod 0755 /usr/local/bin/miracle-banner 2>/dev/null || true
+
+# `clear` redraws the banner instead of leaving a blank screen.
+if [ -x /usr/bin/clear ] && [ ! -e /usr/bin/clear.miracle ]; then
+  mv /usr/bin/clear /usr/bin/clear.miracle 2>/dev/null || true
+fi
+cat > /usr/local/bin/clear <<'MIRACLE_CLEAR'
+#!/bin/sh
+if [ -x /usr/bin/clear.miracle ]; then
+  /usr/bin/clear.miracle 2>/dev/null || printf '\033[H\033[2J\033[3J'
+else
+  printf '\033[H\033[2J\033[3J'
+fi
+[ -f /usr/lib/miracle/banner.sh ] && . /usr/lib/miracle/banner.sh && miracle_banner
+MIRACLE_CLEAR
+chmod 0755 /usr/local/bin/clear 2>/dev/null || true
+
+# Non-login interactive shells read the rc files, so hook the banner there too.
+for RC in /root/.bashrc /root/.zshrc /root/.profile /etc/bash.bashrc; do
+  [ -e "$RC" ] || continue
+  grep -q '00-miracle-banner' "$RC" 2>/dev/null && continue
+  printf '\n# MIRACLE VM1 banner\n[ -f /etc/profile.d/00-miracle-banner.sh ] && . /etc/profile.d/00-miracle-banner.sh\n' >> "$RC" 2>/dev/null || true
 done
-for b in qemu-system-x86_64 qemu-system-aarch64 qemu-system-i386 qemu-system-common; do
-  if command -v "$b" >/dev/null 2>&1; then
-    FOUND="$b"
-  fi
-done
-# Deliberately NOT `pgrep -f qemu-system`: the machine itself is booted by a
-# qemu-system process, so a process scan on the wrong side of the SSH would
-# flag the hypervisor that is *creating* the VPS.  Installed packages and
-# binaries in PATH are what the policy is about.
-echo "MIRACLE_QEMU=$FOUND"
-"""
+
+hostnamectl set-hostname "$(hostname)" >/dev/null 2>&1 || true
+echo MIRACLE_BANNER=ok
+'''.replace("__TITLE__", title)
 
 
 class VPSRuntimeError(RuntimeError):
@@ -778,6 +848,31 @@ class DockerManager:
     async def exec_guest(self, vps: VPS, script: str, *, timeout: float = 180.0) -> str:
         return await asyncio.to_thread(self._exec_guest, vps, script, timeout=timeout)
 
+    def open_shell(
+        self,
+        vps: VPS,
+        *,
+        term: str = "xterm-256color",
+        cols: int = 120,
+        rows: int = 32,
+    ):
+        """Open an interactive shell *inside* the guest for the web console.
+
+        Returns ``(client, channel)``; the caller owns both and must close the
+        client when the terminal goes away.
+        """
+        client = self._guest_client(vps)
+        try:
+            channel = client.invoke_shell(term=term, width=cols, height=rows)
+        except Exception as exc:  # noqa: BLE001 - paramiko raises many types
+            client.close()
+            raise VPSRuntimeError(f"Could not open a shell in the guest: {exc}") from exc
+        channel.settimeout(0.0)
+        return client, channel
+
+    async def open_shell_async(self, vps: VPS, *, cols: int = 120, rows: int = 32):
+        return await asyncio.to_thread(self.open_shell, vps, cols=cols, rows=rows)
+
     def _marks(self, text: str) -> dict[str, str]:
         return {key: value.strip() for key, value in MARK_RE.findall(text)}
 
@@ -854,13 +949,14 @@ echo MIRACLE_HOSTNAME=$(hostname)
             "procs": int(num("PROCS")),
         }
 
-    async def qemu_check(self, vps: VPS) -> str | None:
-        """Name of the QEMU package/process found inside the guest, if any."""
+    async def install_banner(self, vps: VPS) -> bool:
+        """Install the premium ASCII banner in the guest (idempotent)."""
+        title = vps.hostname or vps.name.lower()
         try:
-            output = await self.exec_guest(vps, QEMU_PROBE, timeout=90)
+            output = await self.exec_guest(vps, banner_install(title), timeout=120)
         except VPSRuntimeError:
-            return None
-        return self._marks(output).get("QEMU") or None
+            return False
+        return "MIRACLE_BANNER=ok" in output
 
     # ------------------------------------------------------------------ sshx
     async def install_sshx(self, vps: VPS) -> bool:
@@ -992,6 +1088,7 @@ __all__ = [
     "GUEST_SSH_PORTS",
     "VMState",
     "VPSRuntimeError",
+    "banner_install",
     "random_password",
     "random_session_id",
     "random_vm_name",

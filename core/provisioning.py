@@ -38,6 +38,7 @@ class ProvisionResult:
     hostname: bool = False
     sshx: bool = False
     sshx_detail: str = ""
+    banner: bool = False
     guest_os: str = ""
     image: str = ""
     ports_tried: list[int] = field(default_factory=list)
@@ -138,6 +139,10 @@ async def prepare_guest(bot: "MiracleVM", vps: VPS) -> ProvisionResult:
             await bot.store.drop_sessions(vps.name, keep=alive)
             log.info("Dropped %d dead sshx session(s) on %s", len(vps.sessions) - len(alive), vps.name)
 
+    # The premium login banner: shown on login, on every new terminal and on
+    # `clear`, always with the machine's hostname in it.
+    result.banner = await bot.docker.install_banner(vps)
+
     if bot.settings.sshx_auto_install:
         result.sshx, result.sshx_detail = await bot.docker.ensure_sshx(vps)
         await bot.store.update(vps.name, sshx_installed=result.sshx)
@@ -216,6 +221,7 @@ async def create_machine(
     result.hostname = prepared.hostname
     result.sshx = prepared.sshx
     result.sshx_detail = prepared.sshx_detail
+    result.banner = prepared.banner
     result.guest_os = prepared.guest_os
     await bot.store.update(
         vps.name,
@@ -224,7 +230,6 @@ async def create_machine(
         suspended_at=None,
         sshx_installed=result.sshx or vps.sshx_installed,
     )
-    bot.arm_guard(vps.name)
     return result
 
 
@@ -247,7 +252,6 @@ async def provision_vps(
         result.guest_os = prepared.guest_os
     if result.running:
         await bot.store.update(vps.name, state=STATE_RUNNING)
-        bot.arm_guard(vps.name)
     if notify and result.running and result.ssh_ready:
         await notify_owner(bot, vps, vps_ready_embed(vps, bot.settings))
     return result
@@ -321,9 +325,9 @@ async def resize_machine(
     result.hostname = prepared.hostname
     result.sshx = prepared.sshx
     result.sshx_detail = prepared.sshx_detail
+    result.banner = prepared.banner
     result.guest_os = prepared.guest_os
     await bot.store.update(
         vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None
     )
-    bot.arm_guard(vps.name)
     return result

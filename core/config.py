@@ -138,11 +138,15 @@ class Settings:
     boot_timeout: int
     sshx_auto_install: bool
     sshx_max_sessions: int  # 0 = unlimited
-    qemu_guard: bool
-    qemu_interval: int
-    qemu_grace: int  # seconds after a boot before the qemu guard looks
     max_vps_per_user: int  # 0 = unlimited
     stats_refresh: int
+    # Web panel (the browser control room).
+    panel_enabled: bool
+    panel_host: str
+    panel_port: int
+    panel_user: str
+    panel_password: str
+    panel_public_url: str
     images: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -163,9 +167,9 @@ class Settings:
         if distro_key not in DISTROS:
             distro_key = DEFAULT_DISTRO
 
-        ram = _env_int("VPS_RAM", 6 * 1024)  # megabytes
+        ram = _env_int("VPS_RAM", 8 * 1024)  # megabytes
         cores = _env_int("VPS_CPUS", 4)
-        disk = _env_int("VPS_DISK", 150)  # gigabytes
+        disk = _env_int("VPS_DISK", 80)  # gigabytes
         if min(ram, cores, disk) <= 0:
             raise RuntimeError("VPS_RAM, VPS_CPUS and VPS_DISK must be greater than zero.")
 
@@ -194,15 +198,14 @@ class Settings:
             boot_timeout=max(120, _env_int("BOOT_TIMEOUT", 900)),
             sshx_auto_install=_env_bool("SSHX_AUTO_INSTALL", True),
             sshx_max_sessions=max(0, _env_int("SSHX_MAX_SESSIONS", 0)),
-            qemu_guard=_env_bool("QEMU_GUARD", True),
-            qemu_interval=max(30, _env_int("QEMU_INTERVAL", 90)),
-            # A freshly deployed machine is *built* by QEMU inside its own
-            # container: scanning it while it boots would flag the hypervisor
-            # that is creating it.  The guard stays quiet for this long after
-            # every boot, then starts looking inside the guest.
-            qemu_grace=max(60, _env_int("QEMU_GRACE", 120)),
             max_vps_per_user=max(0, _env_int("MAX_VPS_PER_USER", 0)),
             stats_refresh=max(0, _env_int("STATS_REFRESH", 0)),
+            panel_enabled=_env_bool("PANEL_ENABLED", True),
+            panel_host=_env("PANEL_HOST", "0.0.0.0") or "0.0.0.0",
+            panel_port=max(1, _env_int("PANEL_PORT", 8080)),
+            panel_user=_env("PANEL_USERNAME", "admin") or "admin",
+            panel_password=_env("PANEL_PASSWORD", ""),
+            panel_public_url=_env("PANEL_URL", ""),
             images=images,
         )
 
