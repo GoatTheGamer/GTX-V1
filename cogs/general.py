@@ -29,7 +29,7 @@ class General(commands.Cog):
         embed.add_field(
             name="Bot", value=human_delta(discord.utils.utcnow() - self.bot.started_at), inline=True
         )
-        embed.add_field(name="Docker", value=f"`{self.bot.engine_version}`", inline=True)
+        embed.add_field(name="Incus", value=f"`{self.bot.engine_version}`", inline=True)
         embed.add_field(name="Prefix", value=f"`{self.bot.settings.prefix}`", inline=True)
 
         vps_list = self.bot.store.all()
@@ -53,11 +53,11 @@ class General(commands.Cog):
         embed = discord.Embed(
             title=f"{icon('spark')} Miracle VM1",
             description=(
-                "Premium KVM machines, controlled from Discord.\n"
+                "Premium VPS instances, controlled from Discord.\n"
                 f"{RULE}\n"
                 f"Prefix `{prefix}` · `<>` required · `[]` optional\n"
                 f"**Default machine:** {settings.spec_line} · change it with `spec`\n"
-                "-# Browser panel with a live console · sshx terminals · no SSH, no VNC.\n"
+                "-# SSHX terminals · no SSHX terminal, no SSH/VNC links.\n"
                 "-# Credentials and links are only ever sent by DM."
             ),
             color=COLOR_BRAND,
@@ -67,11 +67,11 @@ class General(commands.Cog):
             value=(
                 f"`{prefix}vps` - every machine you own (no limit)\n"
                 f"`{prefix}manage [@user|name]` - control panel with buttons\n"
-                f"`{prefix}myvps` - pick a machine and open its panel\n"
+                f"`{prefix}myvps` - pick a machine and view its specs\n"
                 f"`{prefix}info [@user|name]` - full details\n"
                 f"`{prefix}spec [ram] [core] [disk]` - resize it, disk kept\n"
                 f"`{prefix}password` - your root password, by DM only\n"
-                f"`{prefix}panel` - the web panel address + how to log in (DM)\n"
+
                 f"`{prefix}sshx [@user|name]` - open a NEW terminal (unlimited)\n"
                 f"`{prefix}sessions [@user|name]` - every terminal open\n"
                 f"`{prefix}endsession <id>` - close one terminal\n"
@@ -93,18 +93,18 @@ class General(commands.Cog):
                 f"`{prefix}reinstall @user` - wipe and rebuild\n"
                 f"`{prefix}delete vps @user|name|all` - delete machines\n"
                 f"`{prefix}vpslist` - the whole fleet\n"
-                f"`{prefix}nodes` - nodes and their Docker version\n"
+                f"`{prefix}nodes` - nodes and their Incus version\n"
                 f"`{prefix}logs [all]` - one machine's output, or the main log + fleet\n"
                 f"`{prefix}doctor` - self-check before blaming the code"
             ),
             inline=False,
         )
         embed.add_field(
-            name=f"{icon('shield')} Protection & panel",
+            name=f"{icon('shield')} Protection",
             value=(
                 f"{icon('shield')} **exit detector** - powering off from inside, a crash or a kill "
                 "freezes the machine instead of losing it.\n"
-                f"{icon('laptop')} **web panel** - log in with `root` and your machine's "
+                f"{icon('laptop')} **SSHX terminal** - log in with `root` and your machine's "
                 "password for a live console, stats and power buttons."
             ),
             inline=False,
@@ -117,14 +117,8 @@ class General(commands.Cog):
             ),
             inline=False,
         )
-        embed.add_field(
-            name="Panel buttons",
-            value="**NEW TERMINAL** · **STATS** · **SESSIONS** · **SUSPEND / RESUME** · "
-            "**RESTART** · **REFRESH**",
-            inline=False,
-        )
         embed.set_author(name="Miracle VM1")
-        embed.set_footer(text="Miracle VM1 · Docker + KVM · premium machines")
+        embed.set_footer(text="Miracle VM1 · SSHX VPS manager")
         await ctx.reply(embed=embed, mention_author=False)
 
 

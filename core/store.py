@@ -58,7 +58,7 @@ class Session:
 
 @dataclass
 class VPS:
-    """One deployed virtual machine (one Docker container)."""
+    """One deployed Incus system container."""
 
     name: str
     owner_id: int

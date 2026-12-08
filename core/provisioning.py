@@ -161,6 +161,10 @@ async def create_machine(
     """Try each candidate image for the OS until one really boots."""
     settings = bot.settings
     candidates = list(settings.candidate_images(vps.distro))
+    if hasattr(bot.docker, "resize_resources"):
+        # Incus resolves official OS images directly; legacy Docker image fallback
+        # tags are not applicable to the system-container backend.
+        candidates = candidates[:1]
     if vps.runner_up and vps.runner_up in candidates:
         candidates.remove(vps.runner_up)
         candidates.insert(0, vps.runner_up)
@@ -275,6 +279,41 @@ async def resize_machine(
     settings = bot.settings
     result = ProvisionResult()
     old = (vps.ram, vps.cores, vps.disk)
+
+    # Incus can adjust container limits in place. Never delete/recreate its
+    # root disk during a resize, because that would destroy user data.
+    if hasattr(bot.docker, "resize_resources"):
+        def incus_step(text: str, percent: int) -> None:
+            if on_step:
+                on_step(text, percent)
+        incus_step("closing SSHX sessions", 10)
+        for session in vps.live_sessions:
+            try:
+                await bot.docker.stop_session(vps, session.pid)
+            except VPSRuntimeError:
+                pass
+        await bot.store.drop_sessions(vps.name, keep=[])
+        try:
+            incus_step("applying Incus RAM / CPU / disk limits", 35)
+            await bot.docker.resize_resources(vps, ram=ram, cores=cores, disk=disk)
+            await bot.store.update(vps.name, ram=ram, cores=cores, disk=disk, state=STATE_INSTALLING)
+            waited = await wait_running(bot, vps, timeout=settings.boot_timeout, on_step=on_step)
+            result.running, result.ssh_ready, result.runstate = waited.running, waited.ssh_ready, waited.runstate
+            result.ports_tried = waited.ports_tried
+            if not (waited.running and waited.ssh_ready):
+                result.errors.extend(waited.errors or ["Container did not return after resizing."])
+                await bot.store.update(vps.name, state=STATE_OFF, last_state="resize-failed")
+                return result
+            incus_step("refreshing hostname and SSHX", 85)
+            prepared = await prepare_guest(bot, vps)
+            result.hostname, result.sshx, result.sshx_detail = prepared.hostname, prepared.sshx, prepared.sshx_detail
+            result.banner, result.guest_os = prepared.banner, prepared.guest_os
+            await bot.store.update(vps.name, state=STATE_RUNNING, suspend_reason="", suspended_at=None)
+            return result
+        except VPSRuntimeError as exc:
+            result.errors.append(str(exc))
+            await bot.store.update(vps.name, ram=old[0], cores=old[1], disk=old[2], state=STATE_OFF, last_state="resize-failed")
+            return result
 
     def step(text: str, percent: int) -> None:
         if on_step:

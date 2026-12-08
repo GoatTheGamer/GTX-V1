@@ -1,10 +1,7 @@
-"""Miracle VM1 — a Discord front end for Docker-managed KVM virtual machines.
+"""Miracle VM — Discord-managed Incus Linux system containers with SSHX.
 
-Every machine is one container built from a QEMU-in-Docker image, so the guest
-has its own kernel, disk, RAM and CPU (and `free -h` / `df -h` / `neofetch`
-report *its* specs, never the host's).  The bot talks to Docker on the host,
-reaches into the guest over SSH for `sshx`, and watches every container so a
-power-off inside the VM becomes a suspend instead of data loss.
+Containers share the host kernel; they are not KVM virtual machines. Docker
+and KVM are not used by the active VPS engine.
 """
 
 from __future__ import annotations
@@ -18,11 +15,10 @@ from discord.ext import commands
 
 from core import emoji
 from core.config import Settings
-from core.docker_manager import DockerManager, VPSRuntimeError
+from core.incus_manager import IncusManager, VPSRuntimeError
 from core.store import Store, VPS
 from core.ui import ManageView, error_embed, set_brand_icon
 from core.utils import utcnow
-from core.webpanel import PanelServer
 
 log = logging.getLogger("miracle")
 
@@ -44,10 +40,9 @@ class MiracleVM(commands.Bot):
         )
         self.settings = settings
         self.store = Store(settings.data_dir / "data.json")
-        self.docker = DockerManager(settings)
+        self.docker = IncusManager(settings)
         self.started_at = utcnow()
         self.engine_version = "unavailable"
-        self.panel = PanelServer(self)
         self._recovery: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------- lifecycle
@@ -55,17 +50,13 @@ class MiracleVM(commands.Bot):
         emoji.check()
         await self.store.load()
         self.engine_version = await self.docker.version()
-        log.info("Docker engine: %s", self.engine_version)
+        log.info("Incus engine: %s", self.engine_version)
         for problem in await self.docker.diagnose():
             log.warning("Engine problem: %s", problem)
 
         for extension in EXTENSIONS:
             await self.load_extension(extension)
         log.info("Loaded %d extension(s)", len(EXTENSIONS))
-
-        # The browser control room (login with the machine's root username and
-        # password, or with the staff account from .env).
-        await self.panel.start()
 
         # Persistent panels: one registered view per stored machine, so the
         # buttons keep working after a restart instead of "session expired".
@@ -84,7 +75,9 @@ class MiracleVM(commands.Bot):
         user = self.user
         log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
         if user is not None:
-            set_brand_icon(user.display_avatar.url)
+            set_brand_icon(self.store.meta_get("brand_logo") or user.display_avatar.url)
+            from core.ui import set_brand_name
+            set_brand_name(self.store.meta_get("brand_name") or "Miracle VM1")
         # A host reboot stops nothing (the container restarts itself), but the
         # guest still needs its hostname and sshx again.
         for vps in self.store.all():
@@ -128,20 +121,11 @@ class MiracleVM(commands.Bot):
         """The file the bot logs to (`data/miracle.log`)."""
         return self.settings.data_dir / "miracle.log"
 
-    @property
-    def panel_url(self) -> str:
-        """Public address of the web panel (PANEL_URL, else PUBLIC_HOST:port)."""
-        settings = self.settings
-        if settings.panel_public_url:
-            return settings.panel_public_url.rstrip("/")
-        return f"http://{settings.display_host}:{settings.panel_port}"
-
     def default_hostname(self) -> str:
         """Hostname new machines get (`>default hostname <name>` sets it)."""
         return self.store.default_hostname.strip()
 
     async def close(self) -> None:
-        await self.panel.stop()
         await super().close()
 
     def schedule_recovery(self, name: str) -> None:

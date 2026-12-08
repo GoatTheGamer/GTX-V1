@@ -115,7 +115,7 @@ class CreateView(discord.ui.View):
                     discord.SelectOption(
                         label=item.label,
                         value=item.name,
-                        description=(item.docker_host or "local Docker")[:100],
+                        description=("Local Incus bridge")[:100],
                         default=item.name == node,
                     )
                     for item in settings.nodes
@@ -867,108 +867,6 @@ class VPSCog(commands.Cog):
             mention_author=False,
         )
 
-    # ------------------------------------------------------------- web panel
-    @commands.command(name="panel", aliases=["web", "dashboard"])
-    @commands.guild_only()
-    async def panel(self, ctx: commands.Context, target: Optional[str] = None) -> None:
-        """Have the web panel address sent to your DMs (never posted in chat)."""
-        vps = await self._resolve_vps(ctx, target)
-        if vps is None:
-            return
-        if not self.bot.settings.panel_enabled:
-            await ctx.reply(
-                embed=warn_embed(
-                    f"{icon('warn')} Panel is off",
-                    "Set `PANEL_PASSWORD` in `.env` and restart the bot to start the "
-                    "web panel, then run this again.",
-                ),
-                mention_author=False,
-            )
-            return
-        url = self.bot.panel_url
-        embed = info_embed(
-            f"{icon('laptop')} Web panel",
-            f"**{url}**\n"
-            f"Sign in with username `root` and the password of `{vps.name}` "
-            f"(`{ctx.prefix}password` sends it again).\n"
-            f"-# staff also have a panel account · the link is only sent here, never in chat",
-        )
-        try:
-            await ctx.author.send(embed=embed)
-        except (discord.Forbidden, discord.HTTPException):
-            await ctx.reply(
-                embed=warn_embed(
-                    f"{icon('lock')} Your DMs are closed",
-                    "Enable direct messages from this server, then run the command again.",
-                ),
-                mention_author=False,
-            )
-            return
-        await ctx.reply(
-            embed=ok_embed(
-                f"{icon('link')} Panel sent",
-                f"The panel address for `{vps.name}` is in your DMs.",
-            ),
-            mention_author=False,
-        )
-
-    # -------------------------------------------------------------- terminals
-    async def _new_session(
-        self, ctx: commands.Context, vps: VPS, target: discord.abc.User
-    ) -> None:
-        if vps.is_suspended:
-            await ctx.reply(
-                embed=warn_embed(
-                    f"{icon('lock')} VPS suspended",
-                    f"`{vps.name}` is frozen, so no terminal can be opened.\n"
-                    f"Run `{ctx.prefix}resume` or press RESUME on the panel first.",
-                ),
-                mention_author=False,
-            )
-            return
-        async with ctx.typing():
-            try:
-                session_id, url, pid = await self.bot.docker.start_session(
-                    vps, opened_by=target.id
-                )
-            except VPSRuntimeError as exc:
-                await ctx.reply(
-                    embed=error_embed("Terminal failed", truncate(str(exc), 1500)),
-                    mention_author=False,
-                )
-                return
-            session = Session(
-                id=session_id,
-                url=url,
-                started_at=iso(utcnow()),
-                opened_by=target.id,
-                pid=pid,
-            )
-            await self.bot.store.add_session(vps.name, session)
-            dropped = await self.bot.limit_sessions(vps)
-
-        fresh = self.bot.store.get(vps.name) or vps
-        try:
-            await target.send(embed=terminal_embed(fresh, url, session))
-        except (discord.Forbidden, discord.HTTPException):
-            await ctx.reply(
-                embed=warn_embed(
-                    f"{icon('laptop')} Terminal {session_id}",
-                    f"{url}\n-# your DMs are closed, so the link is here instead",
-                ),
-                mention_author=False,
-            )
-            return
-        extra = f"\n-# oldest session closed ({dropped})" if dropped else ""
-        await ctx.reply(
-            embed=ok_embed(
-                f"{icon('ok')} Terminal {session_id} ready",
-                f"Sent to your DMs. `{fresh.name}` now has **{len(fresh.live_sessions)}** "
-                f"session(s) open - run `{ctx.prefix}sshx` again for another one.{extra}",
-            ),
-            mention_author=False,
-        )
-
     @commands.command(name="sshx", aliases=["terminal", "webterm", "shell"])
     @commands.guild_only()
     @commands.cooldown(3, 60, commands.BucketType.user)
@@ -1063,7 +961,7 @@ class VPSCog(commands.Cog):
     @commands.command(name="suspend", aliases=["pause", "freeze"])
     @commands.guild_only()
     async def suspend(self, ctx: commands.Context, target: Optional[str] = None) -> None:
-        """Freeze the machine with `docker pause` - memory and disk are kept."""
+        """Freeze the system container with `incus freeze` - memory and disk are kept."""
         vps = await self._resolve_vps(ctx, target)
         if vps is None:
             return
@@ -1345,7 +1243,7 @@ class VPSCog(commands.Cog):
         )
         embed = info_embed(
             f"{icon('scroll')} Main log · {getattr(bot.user, 'name', 'Miracle VM1')}",
-            f"`docker {bot.engine_version}` · uptime {human_delta(discord.utils.utcnow() - bot.started_at)}\n"
+            f"`Incus {bot.engine_version}` · uptime {human_delta(discord.utils.utcnow() - bot.started_at)}\n"
             f"{RULE}\n```{body}```",
         )
         fleet = bot.store.all()

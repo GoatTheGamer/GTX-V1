@@ -169,7 +169,7 @@ class Settings:
 
         ram = _env_int("VPS_RAM", 8 * 1024)  # megabytes
         cores = _env_int("VPS_CPUS", 4)
-        disk = _env_int("VPS_DISK", 150)  # gigabytes
+        disk = _env_int("VPS_DISK", 80)  # gigabytes
         if min(ram, cores, disk) <= 0:
             raise RuntimeError("VPS_RAM, VPS_CPUS and VPS_DISK must be greater than zero.")
 
@@ -200,7 +200,7 @@ class Settings:
             sshx_max_sessions=max(0, _env_int("SSHX_MAX_SESSIONS", 0)),
             max_vps_per_user=max(0, _env_int("MAX_VPS_PER_USER", 0)),
             stats_refresh=max(0, _env_int("STATS_REFRESH", 0)),
-            panel_enabled=_env_bool("PANEL_ENABLED", True),
+            panel_enabled=_env_bool("PANEL_ENABLED", False),
             panel_host=_env("PANEL_HOST", "0.0.0.0") or "0.0.0.0",
             panel_port=max(1, _env_int("PANEL_PORT", 8080)),
             panel_user=_env("PANEL_USERNAME", "admin") or "admin",

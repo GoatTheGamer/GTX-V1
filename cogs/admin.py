@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 from datetime import timedelta
 from typing import Optional
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -25,6 +27,8 @@ from core.ui import (
     plan_line,
     progress_bar,
     ram_text,
+    set_brand_icon,
+    set_brand_name,
     truncate,
 )
 from core.utils import human_delta, iso, parse_bool, utcnow
@@ -54,7 +58,7 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
             f"`{prefix}vpslist` - every machine with live state\n"
             f"`{prefix}logs [@user]` - last container output\n"
             f"`{prefix}logs all` - the main bot log + the whole fleet\n"
-            f"`{prefix}doctor` - self-check: docker, KVM, images, panel, nodes"
+            f"`{prefix}doctor` - self-check: Incus, storage, networking, nodes"
         ),
         inline=False,
     )
@@ -82,7 +86,7 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
     embed.add_field(
         name=f"{icon('node')} Fleet",
         value=(
-            f"`{prefix}nodes` - nodes, their Docker version and machine counts\n"
+            f"`{prefix}nodes` - nodes, their Incus version and machine counts\n"
             f"`{prefix}stats` - engine status\n"
             f"`{prefix}images` - configured OS images"
         ),
@@ -270,7 +274,7 @@ class Admin(commands.Cog):
             rows = await self.bot.docker.node_report()
         embed = info_embed(
             f"{icon('node')} Nodes",
-            "A node is a Docker endpoint. Add more with `NODE_<NAME>_DOCKER_HOST=ssh://root@host`.",
+            "This build uses the local Incus daemon and bridge.",
         )
         for row in rows:
             mine = self.bot.store.on_node(str(row["name"]))
@@ -279,7 +283,7 @@ class Admin(commands.Cog):
                 value=(
                     f"id `{row['name']}`\n"
                     f"endpoint `{row['endpoint']}`\n"
-                    f"docker `{row['version']}`\n"
+                    f"Incus `{row['version']}`\n"
                     f"**{len(mine)}** machine(s) here"
                 ),
                 inline=True,
@@ -487,10 +491,10 @@ class Admin(commands.Cog):
             f"{icon('chart')} Engine status",
             "Only what the bot manages - host hardware stays private.",
         )
-        embed.add_field(name="Docker", value=f"`{info['version']}`", inline=True)
+        embed.add_field(name="Incus", value=f"`{info['version']}`", inline=True)
         embed.add_field(
-            name="KVM",
-            value=f"{icon('ok')} available" if info["kvm"] else f"{icon('warn')} /dev/kvm missing",
+            name="Virtualization",
+            value="Incus system containers (no Docker/KVM)",
             inline=True,
         )
         embed.add_field(name="Containers", value=f"**{info['running']}** live", inline=True)
@@ -508,8 +512,7 @@ class Admin(commands.Cog):
             name="Guards",
             value=(
                 f"exit detector **{'on' if self.bot.settings.suspend_on_exit else 'off'}**\n"
-                f"web panel **{'on' if self.bot.panel.running else 'off'}**\n"
-                f"every **{self.bot.settings.watch_interval}s**"
+            f"{ok} web panel removed; SSHX access only",
             ),
             inline=True,
         )
@@ -545,13 +548,10 @@ class Admin(commands.Cog):
         ok, warn = icon("ok"), icon("warn")
         built = sum(1 for value in images.values() if value)
         lines = [
-            f"{ok if info['version'] != 'unavailable' else warn} Docker `{info['version']}`",
-            f"{ok if info['kvm'] else warn} /dev/kvm "
-            + ("available" if info["kvm"] else "missing - machines are very slow or do not boot"),
-            f"{ok if built else warn} official images built: **{built}/{len(images)}**"
-            + ("" if built else " (run `sudo ./scripts/build-images.sh`)"),
-            f"{ok if self.bot.panel.running else warn} web panel "
-            + ("listening" if self.bot.panel.running else "off (set PANEL_PASSWORD)"),
+            f"{ok if info['version'] != 'unavailable' else warn} Incus `{info['version']}`",
+            f"{ok} Docker and KVM are not used; Incus containers share the host kernel",
+            f"{ok} Debian/Ubuntu images are pulled by Incus on first VPS creation",
+            f"{ok} web panel removed; SSHX access only",
             f"{ok} sshx sessions per machine: **unlimited**"
             if not settings.sshx_max_sessions
             else f"{warn} sshx sessions capped at **{settings.sshx_max_sessions}**",
@@ -575,7 +575,7 @@ class Admin(commands.Cog):
             value=truncate(
                 "\n".join(
                     f"{icon('node')} `{row['name']}` · "
-                    + (f"docker `{row['version']}`" if row["online"] else "unreachable")
+                    + (f"Incus `{row['version']}`" if row["online"] else "unreachable")
                     for row in nodes
                 ),
                 800,
@@ -599,15 +599,70 @@ class Admin(commands.Cog):
             candidates = self.bot.settings.candidate_images(key)
             extra = f" (+{len(candidates) - 1} fallback)" if len(candidates) > 1 else ""
             lines.append(
-                f"{mark} {distro.label} · `{candidates[0]}`{extra} · {ram_text(self.bot.settings.vps_ram)}"
+                f"{mark} {distro.label} · Incus image · {ram_text(self.bot.settings.vps_ram)}"
             )
         embed = info_embed(
             f"{icon('puzzle')} Operating system images",
             truncate("\n".join(lines), 2000)
-            + "\n\n-# pulled images show a check · the bot tries every candidate until one boots",
+            + "\n\n-# Incus downloads the selected Debian/Ubuntu image on first launch",
         )
         await ctx.reply(embed=embed, mention_author=False)
 
+
+    # --------------------------------------------------------------- branding
+    @commands.command(name="botname")
+    @commands.guild_only()
+    async def botname(self, ctx: commands.Context, *, name: str = "") -> None:
+        """Set the Discord bot username and embed brand name (owner only)."""
+        if ctx.author.id != self.bot.settings.owner_id:
+            await ctx.reply(embed=error_embed("Owner only", "Only the configured bot owner can change branding."), mention_author=False)
+            return
+        name = name.strip()
+        if not name or len(name) > 32:
+            await ctx.reply(embed=error_embed("Invalid name", f"Usage: `{ctx.prefix}botname <name>` (1–32 characters)."), mention_author=False)
+            return
+        try:
+            if self.bot.user is None:
+                raise RuntimeError("Bot user is not ready yet.")
+            await self.bot.user.edit(username=name)
+            await self.bot.store.meta_set("brand_name", name)
+            set_brand_name(name)
+        except (discord.HTTPException, RuntimeError) as exc:
+            await ctx.reply(embed=error_embed("Could not change bot name", str(exc)[:900]), mention_author=False)
+            return
+        await ctx.reply(embed=ok_embed("Bot name updated", f"Brand name set to **{name}**. Discord may rate-limit username changes."), mention_author=False)
+
+    @commands.command(name="botlogo")
+    @commands.guild_only()
+    async def botlogo(self, ctx: commands.Context, url: str = "") -> None:
+        """Set the Discord bot avatar and embed logo from an image URL (owner only)."""
+        if ctx.author.id != self.bot.settings.owner_id:
+            await ctx.reply(embed=error_embed("Owner only", "Only the configured bot owner can change branding."), mention_author=False)
+            return
+        url = url.strip()
+        if not url.startswith(("https://", "http://")):
+            await ctx.reply(embed=error_embed("Invalid URL", f"Usage: `{ctx.prefix}botlogo <image-url>`"), mention_author=False)
+            return
+        try:
+            timeout = aiohttp.ClientTimeout(total=15)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.get(url, allow_redirects=True) as response:
+                    if response.status != 200:
+                        raise ValueError(f"Image URL returned HTTP {response.status}.")
+                    if not response.headers.get("Content-Type", "").lower().startswith("image/"):
+                        raise ValueError("The URL must return an image.")
+                    data = await response.content.read(8 * 1024 * 1024 + 1)
+                    if len(data) > 8 * 1024 * 1024:
+                        raise ValueError("Image must be 8 MB or smaller.")
+            if self.bot.user is None:
+                raise RuntimeError("Bot user is not ready yet.")
+            await self.bot.user.edit(avatar=data)
+            await self.bot.store.meta_set("brand_logo", url)
+            set_brand_icon(url)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, discord.HTTPException, RuntimeError) as exc:
+            await ctx.reply(embed=error_embed("Could not change bot logo", str(exc)[:900]), mention_author=False)
+            return
+        await ctx.reply(embed=ok_embed("Bot logo updated", "The bot avatar and embed logo have been updated."), mention_author=False)
 
     # --------------------------------------------------------------- defaults
     @commands.group(name="default", aliases=["defaults"], invoke_without_command=True)
@@ -623,10 +678,10 @@ class Admin(commands.Cog):
                 f"**Hostname** `{host}`\n"
                 f"**Spec** {settings.spec_line}\n"
                 f"**OS** {distro_label(settings.default_distro)}\n"
-                f"**Panel** `{self.bot.panel_url}`\n"
                 f"{RULE}\n"
                 f"`{ctx.prefix}default hostname <name>` - hostname for new machines\n"
-                f"`{ctx.prefix}default hostname reset` - go back to generated names",
+                f"`{ctx.prefix}default hostname reset` - go back to generated names\n"
+                f"`{ctx.prefix}botname <name>` / `{ctx.prefix}botlogo <url>` - change bot branding",
             ),
             mention_author=False,
         )

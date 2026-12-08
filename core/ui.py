@@ -42,6 +42,7 @@ BAR_FULL = "▰"
 BAR_EMPTY = "▱"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 BRAND_ICON: Optional[str] = None
+BRAND_NAME: str = "Miracle VM1"
 
 
 def set_brand_icon(url: Optional[str]) -> None:
@@ -50,9 +51,15 @@ def set_brand_icon(url: Optional[str]) -> None:
     BRAND_ICON = url or None
 
 
+def set_brand_name(name: Optional[str]) -> None:
+    """Remember the configured brand name for embed headers."""
+    global BRAND_NAME
+    BRAND_NAME = (name or "Miracle VM1").strip()[:80] or "Miracle VM1"
+
+
 def _brand(embed: discord.Embed, *, thumbnail: bool = True) -> discord.Embed:
-    embed.set_author(name="MIRACLE VM1", icon_url=BRAND_ICON)
-    embed.set_footer(text="Miracle VM1 · premium machines · Docker + KVM")
+    embed.set_author(name=BRAND_NAME.upper(), icon_url=BRAND_ICON)
+    embed.set_footer(text=f"{BRAND_NAME} · VPS services")
     embed.timestamp = utcnow()
     if thumbnail and BRAND_ICON:
         embed.set_thumbnail(url=BRAND_ICON)
@@ -133,7 +140,7 @@ def state_style(runstate: str) -> tuple[str, str, int, str]:
             icon("suspended"),
             "VPS SUSPENDED",
             COLOR_WARN,
-            "Frozen with `docker pause` - memory and disk are exactly as you left them. "
+            "Frozen with `incus freeze` - memory and disk are exactly as you left them. "
             "No terminal can be opened until it is resumed.",
         )
     if runstate == "shutdown":
@@ -450,7 +457,7 @@ def suspended_embed(vps: VPS, reason: str, *, by_system: bool = True) -> discord
     embed.add_field(
         name="While suspended",
         value=(
-            "The machine is **frozen** (`docker pause`), so nothing can connect to it - "
+            "The machine is **frozen** (`incus freeze`), so nothing can connect to it - "
             "the panel shows VPS SUSPENDED and terminals stay disabled."
         ),
         inline=False,
@@ -542,7 +549,7 @@ def create_prompt_embed(
             f"Deploying for {member.mention}\n"
             f"{RULE}\n"
             f"**1** pick the OS · **2** pick the node · **3** Deploy\n"
-            f"-# QEMU/KVM · real kernel · own disk · sshx browser access"
+            f"-# Incus system container · shared host kernel · SSHX browser access"
         ),
         color=COLOR_BRAND,
     )
@@ -558,12 +565,12 @@ def create_prompt_embed(
     )
     embed.add_field(
         name=f"{icon('node')} Node",
-        value=f"**{target.label}**\n-# {target.docker_host or 'local Docker'}",
+        value=f"**{target.label}**\n-# {'local Incus bridge'}",
         inline=True,
     )
     embed.add_field(
         name=f"{icon('shield')} Protection",
-        value="exit detector **on**\nweb panel **on**\nno SSH command",
+        value="exit detector **on**\nweb panel **removed**\nSSHX terminals only",
         inline=True,
     )
     embed.add_field(
@@ -813,7 +820,7 @@ class ManageView(discord.ui.View):
                 suspended_at=utcnow().isoformat(),
             )
             await interaction.followup.send(
-                f"{icon('suspended')} Machine frozen with `docker pause`. "
+                f"{icon('suspended')} Machine frozen with `incus freeze`. "
                 "Memory and disk are kept - press RESUME to continue.",
                 ephemeral=True,
             )
@@ -1105,6 +1112,7 @@ __all__ = [
     "sessions_embed",
     "spec_change_embed",
     "set_brand_icon",
+    "set_brand_name",
     "state_style",
     "stats_block",
     "stats_embed",

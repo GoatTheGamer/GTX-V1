@@ -4,7 +4,7 @@
   `poweroff`, the guest crashed, the container was killed), it is paused and
   marked suspended instead of being left dead.
 
-Detection is precise: Docker restarts an `unless-stopped` container after an
+Detection is precise: Incus restarts an `unless-stopped` container after an
 in-guest shutdown, which bumps `RestartCount`.  A jump in that counter is an
 exit attempt.
 """
@@ -96,7 +96,7 @@ class Protection(commands.Cog):
             reason = EXIT_REASONS.get(state.runstate)
             if state.status == "running" and state.restarts > vps.restarts_seen:
                 reason = (
-                    "the guest tried to power off, was restarted by Docker and has been frozen"
+                    "the guest tried to power off, was frozen by the manager and has been frozen"
                 )
             if reason is None:
                 continue
