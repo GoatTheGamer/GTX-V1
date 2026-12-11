@@ -99,7 +99,7 @@ ask SSH_PORT_BASE "First published port" "$(fallback SSH_PORT_BASE 22000)"
 # ---------------------------------------------------------------------------
 ask VPS_RAM "Default RAM per machine in MB (8192 = 8 GB)" "$(fallback VPS_RAM 8192)"
 ask VPS_CPUS "Default CPU cores per machine" "$(fallback VPS_CPUS 4)"
-ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 80)"
+ask VPS_DISK "Default disk per machine in GB" "$(fallback VPS_DISK 150)"
 ask MAX_VPS_PER_USER "Machines one member may own (0 = no limit)" \
     "$(fallback MAX_VPS_PER_USER 0)"
 
@@ -149,6 +149,16 @@ ask SSHX_MAX_SESSIONS "Max sshx terminals per machine (0 = unlimited)" \
     "$(fallback SSHX_MAX_SESSIONS 0)"
 
 # ---------------------------------------------------------------------------
+# Branding - the name, the accent colour and the footer on every embed.
+# ---------------------------------------------------------------------------
+ask BOT_NAME "Bot name shown on every embed" "$(fallback BOT_NAME 'MIRACLE VM1')"
+ask BRAND_COLOR "Accent colour in hex, no # (8B5CF6 = violet)" "$(fallback BRAND_COLOR 8B5CF6)"
+ask FOOTER_TEXT "Footer line under every embed" \
+    "$(fallback FOOTER_TEXT 'premium machines · Docker + KVM')"
+ask AUTO_RECOVER "Auto-restart a machine that goes down (true/false)" \
+    "$(fallback AUTO_RECOVER true)"
+
+# ---------------------------------------------------------------------------
 # Optional extras
 # ---------------------------------------------------------------------------
 ask ALERT_CHANNEL_ID "Alert channel ID (optional, Enter to skip)" "$(existing ALERT_CHANNEL_ID)"
@@ -177,12 +187,14 @@ SSH_PORT_BASE=$SSH_PORT_BASE
 PORT_SPAN=1000
 BOOT_TIMEOUT=900
 WATCH_INTERVAL=20
-SUSPEND_ON_EXIT=true
+AUTO_RECOVER=$AUTO_RECOVER
 SSHX_AUTO_INSTALL=true
 SSHX_MAX_SESSIONS=$SSHX_MAX_SESSIONS
 
-# Web panel removed; Discord controls + SSHX only.
-PANEL_ENABLED=false
+# Branding - change these any time and restart the bot.
+BOT_NAME=$BOT_NAME
+BRAND_COLOR=$BRAND_COLOR
+FOOTER_TEXT=$FOOTER_TEXT
 
 CONTAINER_PREFIX=MIRACLE
 RESTART_POLICY=unless-stopped
@@ -209,6 +221,7 @@ printf '   machines   %s MB RAM / %s vCPU / %s GB disk (limit per member: %s)\n'
     "$VPS_RAM" "$VPS_CPUS" "$VPS_DISK" "$MAX_VPS_PER_USER"
 printf '   default OS %s\n' "$DEFAULT_DISTRO"
 printf '   nodes      %s\n' "$NODES"
+printf '   name       %s (colour #%s)\n\n' "$BOT_NAME" "$BRAND_COLOR"
 
 if systemctl is-active --quiet miracle 2>/dev/null; then
     say "The miracle service is running - restarting it to load the new values"

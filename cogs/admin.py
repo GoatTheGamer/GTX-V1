@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-import asyncio
 import logging
 import re
 from datetime import timedelta
 from typing import Optional
 
-import aiohttp
 import discord
 from discord.ext import commands
 
@@ -27,8 +25,6 @@ from core.ui import (
     plan_line,
     progress_bar,
     ram_text,
-    set_brand_icon,
-    set_brand_name,
     truncate,
 )
 from core.utils import human_delta, iso, parse_bool, utcnow
@@ -58,7 +54,7 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
             f"`{prefix}vpslist` - every machine with live state\n"
             f"`{prefix}logs [@user]` - last container output\n"
             f"`{prefix}logs all` - the main bot log + the whole fleet\n"
-            f"`{prefix}doctor` - self-check: Incus, storage, networking, nodes"
+            f"`{prefix}doctor` - self-check: docker, KVM, images, nodes"
         ),
         inline=False,
     )
@@ -68,10 +64,11 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
         inline=False,
     )
     embed.add_field(
-        name=f"{icon('shield')} Protection",
+        name=f"{icon('laptop')} Terminals",
         value=(
-            f"`{prefix}staff suspend @user` - freeze a machine immediately\n"
-            f"`{prefix}staff resume @user` - unfreeze it"
+            f"`{prefix}sshx start @user` - open another terminal\n"
+            f"`{prefix}sshx stop @user` - close every terminal\n"
+            f"`{prefix}sshx restart @user` - close them and open one fresh"
         ),
         inline=False,
     )
@@ -86,7 +83,7 @@ def staff_help_embed(prefix: str, settings) -> discord.Embed:
     embed.add_field(
         name=f"{icon('node')} Fleet",
         value=(
-            f"`{prefix}nodes` - nodes, their Incus version and machine counts\n"
+            f"`{prefix}nodes` - nodes, their Docker version and machine counts\n"
             f"`{prefix}stats` - engine status\n"
             f"`{prefix}images` - configured OS images"
         ),
@@ -183,76 +180,6 @@ class Admin(commands.Cog):
                 mention_author=False,
             )
 
-    @staff_group.command(name="suspend")
-    @commands.guild_only()
-    @is_staff()
-    async def staff_suspend(self, ctx: commands.Context, member: discord.Member) -> None:
-        owned = self.bot.store.vps_all_for(member.id)
-        if not owned:
-            await ctx.reply(
-                embed=error_embed("No machine", f"{member.mention} doesn't own a machine."),
-                mention_author=False,
-            )
-            return
-        done: list[str] = []
-        failed: list[str] = []
-        for vps in owned:
-            try:
-                await self.bot.docker.suspend(vps)
-            except VPSRuntimeError as exc:
-                failed.append(f"`{vps.name}`: {exc}")
-                continue
-            await self.bot.store.update(
-                vps.name,
-                state="suspended",
-                suspend_reason=f"suspended by staff ({ctx.author})",
-                suspended_at=iso(utcnow()),
-            )
-            done.append(vps.name)
-        lines = [f"{icon('suspended')} `{name}` frozen" for name in done]
-        lines += [f"{icon('error')} {line}" for line in failed]
-        await ctx.reply(
-            embed=ok_embed(
-                "Machines suspended" if done else "Could not suspend",
-                "\n".join(lines) or "Nothing changed.",
-            ),
-            mention_author=False,
-        )
-
-    @staff_group.command(name="resume")
-    @commands.guild_only()
-    @is_staff()
-    async def staff_resume(self, ctx: commands.Context, member: discord.Member) -> None:
-        owned = self.bot.store.vps_all_for(member.id)
-        if not owned:
-            await ctx.reply(
-                embed=error_embed("No machine", f"{member.mention} doesn't own a machine."),
-                mention_author=False,
-            )
-            return
-        done: list[str] = []
-        failed: list[str] = []
-        for vps in owned:
-            try:
-                await self.bot.docker.resume(vps)
-            except VPSRuntimeError as exc:
-                failed.append(f"`{vps.name}`: {exc}")
-                continue
-            await self.bot.store.update(
-                vps.name, state="running", suspend_reason="", suspended_at=None
-            )
-            self.bot.schedule_recovery(vps.name)
-            done.append(vps.name)
-        lines = [f"{icon('running')} `{name}` running" for name in done]
-        lines += [f"{icon('error')} {line}" for line in failed]
-        await ctx.reply(
-            embed=ok_embed(
-                "Machines resumed" if done else "Could not resume",
-                "\n".join(lines) or "Nothing changed.",
-            ),
-            mention_author=False,
-        )
-
     async def _show_admins(self, ctx: commands.Context) -> None:
         admins = self.bot.store.admins()
         lines = [f"{icon('crown')} <@{self.bot.settings.owner_id}> - owner (always has access)"]
@@ -274,7 +201,7 @@ class Admin(commands.Cog):
             rows = await self.bot.docker.node_report()
         embed = info_embed(
             f"{icon('node')} Nodes",
-            "This build uses the local Incus daemon and bridge.",
+            "A node is a Docker endpoint. Add more with `NODE_<NAME>_DOCKER_HOST=ssh://root@host`.",
         )
         for row in rows:
             mine = self.bot.store.on_node(str(row["name"]))
@@ -283,7 +210,7 @@ class Admin(commands.Cog):
                 value=(
                     f"id `{row['name']}`\n"
                     f"endpoint `{row['endpoint']}`\n"
-                    f"Incus `{row['version']}`\n"
+                    f"docker `{row['version']}`\n"
                     f"**{len(mine)}** machine(s) here"
                 ),
                 inline=True,
@@ -451,8 +378,6 @@ class Admin(commands.Cog):
                 "suspended": icon("suspended"),
                 "shutdown": icon("off"),
             }.get(state.runstate, icon("unknown"))
-            if vps.is_suspended:
-                style = icon("suspended")
             renew = (
                 "auto-renew"
                 if vps.renew
@@ -491,10 +416,10 @@ class Admin(commands.Cog):
             f"{icon('chart')} Engine status",
             "Only what the bot manages - host hardware stays private.",
         )
-        embed.add_field(name="Incus", value=f"`{info['version']}`", inline=True)
+        embed.add_field(name="Docker", value=f"`{info['version']}`", inline=True)
         embed.add_field(
-            name="Virtualization",
-            value="Incus system containers (no Docker/KVM)",
+            name="KVM",
+            value=f"{icon('ok')} available" if info["kvm"] else f"{icon('warn')} /dev/kvm missing",
             inline=True,
         )
         embed.add_field(name="Containers", value=f"**{info['running']}** live", inline=True)
@@ -502,7 +427,6 @@ class Admin(commands.Cog):
             name="Fleet",
             value=(
                 f"{icon('running')} {counts.get('running', 0)} running\n"
-                f"{icon('suspended')} {counts.get('suspended', 0)} suspended\n"
                 f"{icon('unknown')} {counts.get('off', 0)} off\n"
                 f"`{progress_bar(counts.get('running', 0), total or 1)}`"
             ),
@@ -511,8 +435,8 @@ class Admin(commands.Cog):
         embed.add_field(
             name="Guards",
             value=(
-                f"exit detector **{'on' if self.bot.settings.suspend_on_exit else 'off'}**\n"
-            f"{ok} web panel removed; SSHX access only",
+                f"exit detector **{'on' if self.bot.settings.auto_recover else 'off'}**\n"
+                f"checking every **{self.bot.settings.watch_interval}s**"
             ),
             inline=True,
         )
@@ -548,10 +472,12 @@ class Admin(commands.Cog):
         ok, warn = icon("ok"), icon("warn")
         built = sum(1 for value in images.values() if value)
         lines = [
-            f"{ok if info['version'] != 'unavailable' else warn} Incus `{info['version']}`",
-            f"{ok} Docker and KVM are not used; Incus containers share the host kernel",
-            f"{ok} Debian/Ubuntu images are pulled by Incus on first VPS creation",
-            f"{ok} web panel removed; SSHX access only",
+            f"{ok if info['version'] != 'unavailable' else warn} Docker `{info['version']}`",
+            f"{ok if info['kvm'] else warn} /dev/kvm "
+            + ("available" if info["kvm"] else "missing - machines are very slow or do not boot"),
+            f"{ok if built else warn} official images built: **{built}/{len(images)}**"
+            + ("" if built else " (run `sudo ./scripts/build-images.sh`)"),
+            f"{ok} access is sshx only - no web panel, no SSH",
             f"{ok} sshx sessions per machine: **unlimited**"
             if not settings.sshx_max_sessions
             else f"{warn} sshx sessions capped at **{settings.sshx_max_sessions}**",
@@ -575,7 +501,7 @@ class Admin(commands.Cog):
             value=truncate(
                 "\n".join(
                     f"{icon('node')} `{row['name']}` · "
-                    + (f"Incus `{row['version']}`" if row["online"] else "unreachable")
+                    + (f"docker `{row['version']}`" if row["online"] else "unreachable")
                     for row in nodes
                 ),
                 800,
@@ -599,70 +525,15 @@ class Admin(commands.Cog):
             candidates = self.bot.settings.candidate_images(key)
             extra = f" (+{len(candidates) - 1} fallback)" if len(candidates) > 1 else ""
             lines.append(
-                f"{mark} {distro.label} · Incus image · {ram_text(self.bot.settings.vps_ram)}"
+                f"{mark} {distro.label} · `{candidates[0]}`{extra} · {ram_text(self.bot.settings.vps_ram)}"
             )
         embed = info_embed(
             f"{icon('puzzle')} Operating system images",
             truncate("\n".join(lines), 2000)
-            + "\n\n-# Incus downloads the selected Debian/Ubuntu image on first launch",
+            + "\n\n-# pulled images show a check · the bot tries every candidate until one boots",
         )
         await ctx.reply(embed=embed, mention_author=False)
 
-
-    # --------------------------------------------------------------- branding
-    @commands.command(name="botname")
-    @commands.guild_only()
-    async def botname(self, ctx: commands.Context, *, name: str = "") -> None:
-        """Set the Discord bot username and embed brand name (owner only)."""
-        if ctx.author.id != self.bot.settings.owner_id:
-            await ctx.reply(embed=error_embed("Owner only", "Only the configured bot owner can change branding."), mention_author=False)
-            return
-        name = name.strip()
-        if not name or len(name) > 32:
-            await ctx.reply(embed=error_embed("Invalid name", f"Usage: `{ctx.prefix}botname <name>` (1–32 characters)."), mention_author=False)
-            return
-        try:
-            if self.bot.user is None:
-                raise RuntimeError("Bot user is not ready yet.")
-            await self.bot.user.edit(username=name)
-            await self.bot.store.meta_set("brand_name", name)
-            set_brand_name(name)
-        except (discord.HTTPException, RuntimeError) as exc:
-            await ctx.reply(embed=error_embed("Could not change bot name", str(exc)[:900]), mention_author=False)
-            return
-        await ctx.reply(embed=ok_embed("Bot name updated", f"Brand name set to **{name}**. Discord may rate-limit username changes."), mention_author=False)
-
-    @commands.command(name="botlogo")
-    @commands.guild_only()
-    async def botlogo(self, ctx: commands.Context, url: str = "") -> None:
-        """Set the Discord bot avatar and embed logo from an image URL (owner only)."""
-        if ctx.author.id != self.bot.settings.owner_id:
-            await ctx.reply(embed=error_embed("Owner only", "Only the configured bot owner can change branding."), mention_author=False)
-            return
-        url = url.strip()
-        if not url.startswith(("https://", "http://")):
-            await ctx.reply(embed=error_embed("Invalid URL", f"Usage: `{ctx.prefix}botlogo <image-url>`"), mention_author=False)
-            return
-        try:
-            timeout = aiohttp.ClientTimeout(total=15)
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(url, allow_redirects=True) as response:
-                    if response.status != 200:
-                        raise ValueError(f"Image URL returned HTTP {response.status}.")
-                    if not response.headers.get("Content-Type", "").lower().startswith("image/"):
-                        raise ValueError("The URL must return an image.")
-                    data = await response.content.read(8 * 1024 * 1024 + 1)
-                    if len(data) > 8 * 1024 * 1024:
-                        raise ValueError("Image must be 8 MB or smaller.")
-            if self.bot.user is None:
-                raise RuntimeError("Bot user is not ready yet.")
-            await self.bot.user.edit(avatar=data)
-            await self.bot.store.meta_set("brand_logo", url)
-            set_brand_icon(url)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, discord.HTTPException, RuntimeError) as exc:
-            await ctx.reply(embed=error_embed("Could not change bot logo", str(exc)[:900]), mention_author=False)
-            return
-        await ctx.reply(embed=ok_embed("Bot logo updated", "The bot avatar and embed logo have been updated."), mention_author=False)
 
     # --------------------------------------------------------------- defaults
     @commands.group(name="default", aliases=["defaults"], invoke_without_command=True)
@@ -678,10 +549,11 @@ class Admin(commands.Cog):
                 f"**Hostname** `{host}`\n"
                 f"**Spec** {settings.spec_line}\n"
                 f"**OS** {distro_label(settings.default_distro)}\n"
+                f"**Name** {settings.bot_name} · colour `#{settings.brand_color:06X}`\n"
+                f"**Prefix** `{ctx.prefix}`\n"
                 f"{RULE}\n"
                 f"`{ctx.prefix}default hostname <name>` - hostname for new machines\n"
-                f"`{ctx.prefix}default hostname reset` - go back to generated names\n"
-                f"`{ctx.prefix}botname <name>` / `{ctx.prefix}botlogo <url>` - change bot branding",
+                f"`{ctx.prefix}default hostname reset` - go back to generated names",
             ),
             mention_author=False,
         )
@@ -735,7 +607,7 @@ class Admin(commands.Cog):
         for vps in self.bot.store.all():
             await self.bot.store.update(vps.name, hostname=name)
             fresh = self.bot.store.get(vps.name) or vps
-            if fresh.state != "running" or fresh.is_suspended:
+            if fresh.state != "running":
                 continue
             try:
                 if await self.bot.docker.set_identity(fresh):

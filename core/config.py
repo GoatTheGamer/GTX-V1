@@ -50,6 +50,18 @@ def _data_dir(raw: str) -> Path:
     return path if path.is_absolute() else (BASE_DIR / path)
 
 
+def _env_color(name: str, default: int) -> int:
+    """Read a `#RRGGBB` (or `RRGGBB`) colour, falling back to `default`."""
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    text = raw.strip().lstrip("#")
+    try:
+        return int(text, 16) & 0xFFFFFF
+    except ValueError:
+        return default
+
+
 def _env_optional_int(name: str) -> int | None:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
@@ -129,7 +141,7 @@ class Settings:
     ssh_port_base: int
     port_span: int
     watch_interval: int
-    suspend_on_exit: bool
+    auto_recover: bool
     alert_channel: int | None
     guild_id: int | None
     nodes: tuple[Node, ...]
@@ -140,13 +152,10 @@ class Settings:
     sshx_max_sessions: int  # 0 = unlimited
     max_vps_per_user: int  # 0 = unlimited
     stats_refresh: int
-    # Web panel (the browser control room).
-    panel_enabled: bool
-    panel_host: str
-    panel_port: int
-    panel_user: str
-    panel_password: str
-    panel_public_url: str
+    # Branding - every string below is yours to change in .env.
+    bot_name: str
+    footer_text: str
+    brand_color: int
     images: dict[str, str] = field(default_factory=dict)
 
     @classmethod
@@ -169,7 +178,7 @@ class Settings:
 
         ram = _env_int("VPS_RAM", 8 * 1024)  # megabytes
         cores = _env_int("VPS_CPUS", 4)
-        disk = _env_int("VPS_DISK", 80)  # gigabytes
+        disk = _env_int("VPS_DISK", 150)  # gigabytes
         if min(ram, cores, disk) <= 0:
             raise RuntimeError("VPS_RAM, VPS_CPUS and VPS_DISK must be greater than zero.")
 
@@ -189,7 +198,7 @@ class Settings:
             ssh_port_base=_env_int("SSH_PORT_BASE", 22000),
             port_span=max(16, _env_int("PORT_SPAN", 1000)),
             watch_interval=max(5, _env_int("WATCH_INTERVAL", 20)),
-            suspend_on_exit=_env_bool("SUSPEND_ON_EXIT", True),
+            auto_recover=_env_bool("AUTO_RECOVER", True),
             alert_channel=_env_optional_int("ALERT_CHANNEL_ID"),
             guild_id=_env_optional_int("GUILD_ID"),
             nodes=_parse_nodes(_env("NODES", "main")),
@@ -200,12 +209,9 @@ class Settings:
             sshx_max_sessions=max(0, _env_int("SSHX_MAX_SESSIONS", 0)),
             max_vps_per_user=max(0, _env_int("MAX_VPS_PER_USER", 0)),
             stats_refresh=max(0, _env_int("STATS_REFRESH", 0)),
-            panel_enabled=_env_bool("PANEL_ENABLED", False),
-            panel_host=_env("PANEL_HOST", "0.0.0.0") or "0.0.0.0",
-            panel_port=max(1, _env_int("PANEL_PORT", 8080)),
-            panel_user=_env("PANEL_USERNAME", "admin") or "admin",
-            panel_password=_env("PANEL_PASSWORD", ""),
-            panel_public_url=_env("PANEL_URL", ""),
+            bot_name=_env("BOT_NAME", "MIRACLE VM1") or "MIRACLE VM1",
+            footer_text=_env("FOOTER_TEXT", "premium machines · Docker + KVM") or "",
+            brand_color=_env_color("BRAND_COLOR", 0x8B5CF6),
             images=images,
         )
 

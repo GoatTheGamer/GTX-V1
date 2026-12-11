@@ -4,8 +4,7 @@
 #   ./scripts/fix.sh --logs <name>          last lines of a machine's container
 #   ./scripts/fix.sh --stats <name>         live container resource usage
 #   ./scripts/fix.sh --stop <name>          stop a machine container
-#   ./scripts/fix.sh --pause <name>         freeze it (docker pause)
-#   ./scripts/fix.sh --unpause <name>       thaw it (docker unpause)
+#   ./scripts/fix.sh --start <name>         start a stopped machine
 #   ./scripts/fix.sh --diagnose             docker, KVM, images, service, fleet
 #   ./scripts/fix.sh --pull                 pull every candidate OS image
 #   ./scripts/fix.sh --restart              restart the bot service
@@ -55,15 +54,10 @@ case "${1:-}" in
         [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --stop <container>"
         docker stop -t 20 "$2"
         ;;
-    --pause)
+    --start)
         need_docker
-        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --pause <container>"
-        docker pause "$2"
-        ;;
-    --unpause)
-        need_docker
-        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --unpause <container>"
-        docker unpause "$2"
+        [ -n "${2:-}" ] || die "Usage: ./scripts/fix.sh --start <container>"
+        docker start "$2"
         ;;
     --diagnose)
         say "Bot service"

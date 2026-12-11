@@ -1,10 +1,10 @@
 """Background work: the exit detector, the sshx retry loop and renewals.
 
 * **exit detector** - if a machine that should be running stops (somebody typed
-  `poweroff`, the guest crashed, the container was killed), it is paused and
-  marked suspended instead of being left dead.
+  `poweroff`, the guest crashed, the container was killed), it is started again
+  on the same disk instead of being left dead.
 
-Detection is precise: Incus restarts an `unless-stopped` container after an
+Detection is precise: Docker restarts an `unless-stopped` container after an
 in-guest shutdown, which bumps `RestartCount`.  A jump in that counter is an
 exit attempt.
 """
@@ -19,8 +19,8 @@ import discord
 from discord.ext import commands, tasks
 
 from core.docker_manager import VPSRuntimeError
-from core.store import STATE_RUNNING, STATE_SUSPENDED, VPS
-from core.ui import error_embed, info_embed, suspended_embed
+from core.store import STATE_RUNNING, VPS
+from core.ui import error_embed, info_embed, recovered_embed
 from core.utils import iso, utcnow
 
 log = logging.getLogger("miracle.tasks")
@@ -29,7 +29,6 @@ EXIT_REASONS = {
     "shutdown": "the guest was powered off from inside (shutdown, halt or poweroff)",
     "crashed": "the machine crashed or restarted itself",
     "stopped": "the container stopped",
-    "suspended": "the machine was paused outside the panel",
 }
 
 # A freshly deployed machine needs a moment before being "down" counts.
@@ -68,7 +67,7 @@ class Protection(commands.Cog):
         log.error("Watchdog crashed: %s", error, exc_info=error)
 
     async def _watch_tick(self) -> None:
-        if not self.bot.settings.suspend_on_exit:
+        if not self.bot.settings.auto_recover:
             return
         now = utcnow()
         for vps in self.bot.store.all():
@@ -79,15 +78,6 @@ class Protection(commands.Cog):
                 continue
             state = await self.bot.docker.probe(vps)
 
-            if state.status == "paused":
-                await self.bot.store.update(
-                    vps.name,
-                    state=STATE_SUSPENDED,
-                    suspend_reason="paused outside the panel",
-                    suspended_at=vps.suspended_at or iso(now),
-                )
-                continue
-
             if state.status == "running" and state.restarts <= vps.restarts_seen:
                 if state.restarts != vps.restarts_seen:
                     await self.bot.store.update(vps.name, restarts_seen=state.restarts)
@@ -95,29 +85,32 @@ class Protection(commands.Cog):
 
             reason = EXIT_REASONS.get(state.runstate)
             if state.status == "running" and state.restarts > vps.restarts_seen:
-                reason = (
-                    "the guest tried to power off, was frozen by the manager and has been frozen"
-                )
+                reason = "the guest tried to power off and Docker restarted the container"
             if reason is None:
-                continue
-            await self._suspend(vps, reason, restarts=state.restarts)
+                reason = "the machine stopped answering"
+            await self._recover(vps, reason, restarts=state.restarts)
 
-    async def _suspend(self, vps: VPS, reason: str, *, restarts: int = 0) -> None:
+    async def _recover(self, vps: VPS, reason: str, *, restarts: int = 0) -> None:
+        """Start a machine that went down again - the disk is always kept."""
+        fixed = False
         try:
-            await self.bot.docker.suspend(vps)
+            await self.bot.docker.start(vps)
+            fixed = True
         except VPSRuntimeError:
-            log.warning("Could not freeze %s before suspending it", vps.name, exc_info=True)
+            log.warning("Could not start %s after an exit", vps.name, exc_info=True)
         await self.bot.store.update(
             vps.name,
-            state=STATE_SUSPENDED,
-            suspend_reason=reason,
-            suspended_at=iso(utcnow()),
+            state=STATE_RUNNING if fixed else "off",
             exit_events=vps.exit_events + 1,
             restarts_seen=max(restarts, vps.restarts_seen),
-            last_state="suspended",
+            last_state="recovered" if fixed else "down",
         )
-        log.warning("Exit detected on %s (%s) - suspended", vps.name, reason)
-        await self._alert(vps, suspended_embed(vps, reason), "exit detector triggered")
+        log.warning(
+            "Exit detected on %s (%s) - %s", vps.name, reason, "restarted" if fixed else "offline"
+        )
+        if fixed:
+            self.bot.schedule_recovery(vps.name)
+        await self._alert(vps, recovered_embed(vps, reason, fixed), "exit detector triggered")
 
     async def _alert(self, vps: VPS, embed: discord.Embed, headline: str) -> None:
         try:
@@ -160,7 +153,7 @@ class Protection(commands.Cog):
             return
         now = utcnow()
         for vps in self.bot.store.all():
-            if vps.state != STATE_RUNNING or vps.is_suspended or vps.sshx_installed:
+            if vps.state != STATE_RUNNING or vps.sshx_installed:
                 continue
             created = vps.created_dt()
             if created is not None and (now - created).total_seconds() < 60:

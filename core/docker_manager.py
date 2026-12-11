@@ -586,8 +586,10 @@ class DockerManager:
         if vps.alt_port:
             ports.append(vps.alt_port)
         mappings: list[str] = []
+        # Bound to 127.0.0.1 on purpose: the guest sshd is the bot's private
+        # way in (sshx, stats, hostname), never a door for the internet.
         for host_port, guest_port in zip(ports, GUEST_SSH_PORTS):
-            mappings += ["-p", f"{host_port}:{guest_port}"]
+            mappings += ["-p", f"127.0.0.1:{host_port}:{guest_port}"]
 
         env = {
             # The documented contract.
@@ -654,52 +656,16 @@ class DockerManager:
     async def start(self, vps: VPS) -> None:
         await asyncio.to_thread(self._call, ["start", vps.container], node=vps.node)
 
-    async def suspend(self, vps: VPS) -> None:
-        """Freeze the machine with `docker pause`.
-
-        Memory stays allocated and the guest keeps its exact state.  Nothing is
-        stopped, so nothing is lost - and a frozen machine cannot be reached
-        from outside, which is the point.
-        """
-        await asyncio.to_thread(self._suspend_sync, vps)
-
-    def _suspend_sync(self, vps: VPS) -> None:
-        state = self._probe_sync(vps)
-        if state.status == "paused":
-            return
-        if state.status != "running":
-            raise VPSRuntimeError(
-                f"The machine is `{state.status}`, not running - there is nothing to freeze. "
-                "Press RESUME to start it."
-            )
-        self._call(["pause", vps.container], node=vps.node)
-
-    async def resume(self, vps: VPS) -> None:
-        await asyncio.to_thread(self._resume_sync, vps)
-
-    def _resume_sync(self, vps: VPS) -> None:
-        state = self._probe_sync(vps)
-        if state.status == "paused":
-            self._call(["unpause", vps.container], node=vps.node)
-        elif state.status in {"running", "restarting"}:
-            return
-        else:
-            self._call(["start", vps.container], node=vps.node)
-
     async def restart(self, vps: VPS) -> None:
         await asyncio.to_thread(self._restart_sync, vps)
 
     def _restart_sync(self, vps: VPS) -> None:
-        if self._probe_sync(vps).status == "paused":
-            self._call(["unpause", vps.container], node=vps.node)
         self._call(["restart", "-t", "20", vps.container], node=vps.node, timeout=180)
 
     async def stop(self, vps: VPS) -> None:
         await asyncio.to_thread(self._stop_sync, vps)
 
     def _stop_sync(self, vps: VPS) -> None:
-        if self._probe_sync(vps).status == "paused":
-            self._call(["unpause", vps.container], node=vps.node)
         self._call(["stop", "-t", "20", vps.container], node=vps.node, timeout=180)
 
     async def remove_container(self, vps: VPS) -> None:

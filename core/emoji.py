@@ -55,6 +55,21 @@ _ICONS: dict[str, str] = {
     "clock": "\U0001f550",
     "link": "\U0001f517",
     "dot": "\u2022",
+    # premium set - all single codepoints with default emoji presentation
+    "gem": "\U0001f48e",
+    "trophy": "\U0001f3c6",
+    "medal": "\U0001f3c5",
+    "gift": "\U0001f381",
+    "satellite": "\U0001f6f0",
+    "bell": "\U0001f514",
+    "bulb": "\U0001f4a1",
+    "target": "\U0001f3af",
+    "battery": "\U0001f50b",
+    "signal": "\U0001f4f6",
+    "handshake": "\U0001f91d",
+    "wave": "\U0001f44b",
+    "pushpin": "\U0001f4cc",
+    "purple": "\U0001f49c",
 }
 
 # Characters that must never appear inside an icon.

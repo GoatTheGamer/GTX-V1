@@ -4,10 +4,8 @@ Rules this file follows, because breaking them is what made the bot look broken:
 
 * every icon comes from `core.emoji` - one codepoint, default presentation, no
   custom `:name:` syntax, no variation selectors;
-* a suspended machine never offers a terminal: the panel says SUSPENDED and
-  the terminal/statistics buttons are disabled;
-* nothing shows the host's hardware, and no SSH details are shown at all -
-  access is an sshx browser terminal started inside the guest.
+* nothing shows the host's hardware, and there is no SSH access at all: the
+  only way in is an sshx browser terminal started inside the guest.
 """
 
 from __future__ import annotations
@@ -42,7 +40,22 @@ BAR_FULL = "▰"
 BAR_EMPTY = "▱"
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 BRAND_ICON: Optional[str] = None
-BRAND_NAME: str = "Miracle VM1"
+BOT_NAME = "MIRACLE VM1"
+FOOTER_TEXT = "premium machines · Docker + KVM"
+COLOR_CUSTOM = COLOR_BRAND
+
+
+def configure(settings: "Settings") -> None:
+    """Apply the branding from .env (BOT_NAME, FOOTER_TEXT, BRAND_COLOR)."""
+    global BOT_NAME, FOOTER_TEXT, COLOR_CUSTOM
+    BOT_NAME = getattr(settings, "bot_name", "") or BOT_NAME
+    FOOTER_TEXT = getattr(settings, "footer_text", "") or ""
+    COLOR_CUSTOM = getattr(settings, "brand_color", 0) or COLOR_CUSTOM
+
+
+def accent() -> int:
+    """The accent colour from .env."""
+    return COLOR_CUSTOM
 
 
 def set_brand_icon(url: Optional[str]) -> None:
@@ -51,15 +64,9 @@ def set_brand_icon(url: Optional[str]) -> None:
     BRAND_ICON = url or None
 
 
-def set_brand_name(name: Optional[str]) -> None:
-    """Remember the configured brand name for embed headers."""
-    global BRAND_NAME
-    BRAND_NAME = (name or "Miracle VM1").strip()[:80] or "Miracle VM1"
-
-
 def _brand(embed: discord.Embed, *, thumbnail: bool = True) -> discord.Embed:
-    embed.set_author(name=BRAND_NAME.upper(), icon_url=BRAND_ICON)
-    embed.set_footer(text=f"{BRAND_NAME} · VPS services")
+    embed.set_author(name=BOT_NAME, icon_url=BRAND_ICON)
+    embed.set_footer(text=f"{BOT_NAME} · {FOOTER_TEXT}" if FOOTER_TEXT else BOT_NAME)
     embed.timestamp = utcnow()
     if thumbnail and BRAND_ICON:
         embed.set_thumbnail(url=BRAND_ICON)
@@ -75,7 +82,7 @@ def error_embed(title: str, description: str | None = None) -> discord.Embed:
 
 
 def info_embed(title: str, description: str | None = None) -> discord.Embed:
-    return _brand(discord.Embed(title=title, description=description, color=COLOR_BRAND), thumbnail=False)
+    return _brand(discord.Embed(title=title, description=description, color=accent()), thumbnail=False)
 
 
 def warn_embed(title: str, description: str | None = None) -> discord.Embed:
@@ -135,20 +142,12 @@ def state_style(runstate: str) -> tuple[str, str, int, str]:
             COLOR_OK,
             "Live and reachable. Open as many browser terminals as you like.",
         )
-    if runstate == "suspended":
-        return (
-            icon("suspended"),
-            "VPS SUSPENDED",
-            COLOR_WARN,
-            "Frozen with `incus freeze` - memory and disk are exactly as you left them. "
-            "No terminal can be opened until it is resumed.",
-        )
     if runstate == "shutdown":
         return (
             icon("off"),
             "POWERED OFF FROM INSIDE",
             COLOR_WARN,
-            "The guest tried to power itself off and was caught. RESUME boots it again.",
+            "The guest powered itself off. `restart` or the START button boots it again.",
         )
     if runstate == "crashed":
         return (
@@ -162,7 +161,7 @@ def state_style(runstate: str) -> tuple[str, str, int, str]:
             icon("unknown"),
             "OFFLINE",
             COLOR_IDLE,
-            "No container is running for this machine. RESUME starts it.",
+            "No container is running for this machine. `restart` or the START button boots it.",
         )
     if runstate == "installing":
         return (
@@ -253,9 +252,6 @@ def vps_manage_embed(
     runstate = getattr(state, "runstate", "unknown")
     if vps.state == "installing":
         runstate = "installing"
-    if vps.state == "suspended" and runstate == "running":
-        runstate = "suspended"
-
     icon_text, word, color, blurb = state_style(runstate)
     distro = get_distro(vps.distro)
     node = settings.node(vps.node)
@@ -284,36 +280,24 @@ def vps_manage_embed(
         value=(
             "**sshx browser terminal only**\n"
             f"prompt `{vps.prompt}`\n"
-            f"-# no SSH port, no VNC - nothing else answers"
+            f"-# no SSH, no VNC - nothing else answers"
         ),
         inline=True,
     )
     embed.add_field(
         name=f"{icon('shield')} Protection",
         value=(
-            ("**suspended** - " + (vps.suspend_reason or "frozen") + "\n")
-            if vps.is_suspended
-            else "exit detector **armed**\nweb console **online**\n"
-        )
-        + f"caught **{vps.exit_events}** exit(s)",
+            "exit detector **armed**\n"
+            f"caught **{vps.exit_events}** exit(s)"
+        ),
         inline=True,
     )
 
-    if vps.is_suspended:
-        embed.add_field(
-            name=f"{icon('lock')} Terminals",
-            value=(
-                "**VPS is suspended.** Terminals are unavailable while it is frozen.\n"
-                f"frozen {_timestamp(vps.suspended_dt())} - press **RESUME**."
-            ),
-            inline=False,
-        )
-    else:
-        embed.add_field(
-            name=f"{icon('laptop')} Terminals",
-            value=session_lines(vps),
-            inline=False,
-        )
+    embed.add_field(
+        name=f"{icon('laptop')} Terminals",
+        value=session_lines(vps),
+        inline=False,
+    )
 
     embed.add_field(name=f"{icon('clock')} Created", value=_timestamp(vps.created_dt()), inline=True)
     embed.add_field(name=f"{icon('refresh')} Renewal", value=renewal_text(vps), inline=True)
@@ -364,7 +348,7 @@ def sessions_embed(vps: VPS) -> discord.Embed:
                 or "Nothing is open yet. Press **NEW TERMINAL**."
             )
         ),
-        color=COLOR_BRAND,
+        color=accent(),
     )
     embed.set_footer(text="Unlimited sessions · close one with `endsession <id>`")
     return _brand(embed, thumbnail=False)
@@ -372,7 +356,7 @@ def sessions_embed(vps: VPS) -> discord.Embed:
 
 def stats_embed(vps: VPS, stats: dict | None, state: "VMState | None") -> discord.Embed:
     runstate = getattr(state, "runstate", "unknown")
-    icon_text, _, color, _ = state_style("suspended" if vps.is_suspended else runstate)
+    icon_text, _, color, _ = state_style(runstate)
     embed = discord.Embed(
         title=f"{icon_text}  Live statistics · {vps.name}",
         description=f"Read from **inside** the guest, never from the host.\n{RULE}",
@@ -405,7 +389,7 @@ def stats_embed(vps: VPS, stats: dict | None, state: "VMState | None") -> discor
     else:
         embed.add_field(
             name="No data",
-            value="The machine is suspended or still booting - press RESUME, then STATS again.",
+            value="The machine is still booting or offline - press SSHX START, then STATS again.",
             inline=False,
         )
     return _brand(embed)
@@ -438,33 +422,34 @@ def vps_ready_embed(vps: VPS, settings: "Settings") -> discord.Embed:
     return _brand(embed)
 
 
-def suspended_embed(vps: VPS, reason: str, *, by_system: bool = True) -> discord.Embed:
+def recovered_embed(vps: VPS, reason: str, fixed: bool) -> discord.Embed:
+    """The exit detector caught a machine going down - say what it did."""
     title = (
-        f"{icon('shield')}  Exit caught - machine suspended"
-        if by_system
-        else f"{icon('suspended')}  Machine suspended"
+        f"{icon('refresh')}  Machine went down - restarted"
+        if fixed
+        else f"{icon('warn')}  Machine went down"
     )
     embed = discord.Embed(
         title=title,
         description=(
-            f"`{vps.name}` was suspended instead of being shut down.\n"
+            f"`{vps.name}` stopped or crashed.\n"
             f"{RULE}\n"
             f"**Reason:** {reason}\n"
-            "Nothing was lost: RAM and disk are exactly as they were."
+            + (
+                "It is booting again on the same disk - your files are kept."
+                if fixed
+                else "Staff need to start it with `start`."
+            )
         ),
-        color=COLOR_WARN,
+        color=COLOR_OK if fixed else COLOR_WARN,
     )
     embed.add_field(
-        name="While suspended",
+        name="Terminals",
         value=(
-            "The machine is **frozen** (`incus freeze`), so nothing can connect to it - "
-            "the panel shows VPS SUSPENDED and terminals stay disabled."
+            "Old sshx sessions ended. Run `sshx` to open a new one."
+            if fixed
+            else "All terminals are closed while it is offline."
         ),
-        inline=False,
-    )
-    embed.add_field(
-        name="To continue",
-        value="Press **RESUME** on the panel or run `resume`. It picks up exactly where it stopped.",
         inline=False,
     )
     return _brand(embed)
@@ -498,7 +483,7 @@ def deploy_embed(
             f"`{bar}` **{total}%**\n"
             f"{spinner} {step}"
         ),
-        color=COLOR_BRAND,
+        color=accent(),
     )
     checks = [
         ("image ready", 15),
@@ -521,8 +506,8 @@ def deploy_embed(
         value=f"**{ram_text(vps.ram)}** RAM\n**{vps.cores}** vCPU\n**{vps.disk}** GB SSD",
         inline=True,
     )
-    embed.set_footer(text="Miracle VM1 · your credentials and links arrive by DM")
-    embed.set_author(name="MIRACLE VM1", icon_url=BRAND_ICON)
+    embed.set_footer(text=f"{BOT_NAME} · your terminal links arrive by DM")
+    embed.set_author(name=BOT_NAME, icon_url=BRAND_ICON)
     embed.timestamp = utcnow()
     return embed
 
@@ -549,9 +534,9 @@ def create_prompt_embed(
             f"Deploying for {member.mention}\n"
             f"{RULE}\n"
             f"**1** pick the OS · **2** pick the node · **3** Deploy\n"
-            f"-# Incus system container · shared host kernel · SSHX browser access"
+            f"-# QEMU/KVM · real kernel · own disk · sshx browser access"
         ),
-        color=COLOR_BRAND,
+        color=accent(),
     )
     embed.add_field(
         name=f"{icon('star')} Specification",
@@ -565,17 +550,17 @@ def create_prompt_embed(
     )
     embed.add_field(
         name=f"{icon('node')} Node",
-        value=f"**{target.label}**\n-# {'local Incus bridge'}",
+        value=f"**{target.label}**\n-# {target.docker_host or 'local Docker'}",
         inline=True,
     )
     embed.add_field(
         name=f"{icon('shield')} Protection",
-        value="exit detector **on**\nweb panel **removed**\nSSHX terminals only",
+        value="exit detector **on**\nauto-recover **on**\nno SSH, no VNC",
         inline=True,
     )
     embed.add_field(
         name=f"{icon('laptop')} Access",
-        value="unlimited sshx\ntbrowser terminals",
+        value="unlimited sshx\nbrowser terminals",
         inline=True,
     )
     embed.add_field(
@@ -606,11 +591,12 @@ def _slug(name: str) -> str:
 
 
 class ManageView(discord.ui.View):
-    """The control panel.
+    """The control panel: sshx start, stop and restart - nothing else.
 
-    Six fixed buttons with fixed custom ids, so the panel keeps working after a
-    restart.  `apply_state` decides what is clickable: a suspended machine has
-    no terminal and no statistics, and the power button becomes RESUME.
+    Five fixed buttons with fixed custom ids, so the panel keeps working after
+    a restart.  `apply_state` decides what is clickable: a machine that is not
+    running cannot start a terminal, and a machine with no terminal cannot
+    stop or restart one.
     """
 
     def __init__(self, bot: "MiracleVM", vps_name: str, *, timeout: float | None = None) -> None:
@@ -618,40 +604,25 @@ class ManageView(discord.ui.View):
         self.bot = bot
         self.vps_name = vps_name
         slug = _slug(vps_name)
-        # Stable ids: they must not change when the power button flips between
-        # SUSPEND and RESUME, or the persistent view stops matching.
-        mapping = {
-            "new": "new",
-            "stats": "stats",
-            "sessions": "sessions",
-            "suspend": "power",
-            "restart": "restart",
-            "refresh": "refresh",
-        }
-        for child in self.children:
+        order = ("start", "stats", "stop", "restart", "refresh")
+        for index, child in enumerate(self.children):
             if isinstance(child, discord.ui.Button):
-                key = (child.label or "button").lower().split()[0]
-                child.custom_id = f"miracle:{slug}:{mapping.get(key, key)}"
+                key = order[index] if index < len(order) else f"button{index}"
+                child.custom_id = f"miracle:{slug}:{key}"
 
     # ------------------------------------------------------------------ state
-    def apply_state(self, state: "VMState | None", *, suspended: bool) -> None:
-        running = getattr(state, "status", "unknown") == "running" and not suspended
+    def apply_state(self, state: "VMState | None", *, suspended: bool = False) -> None:
+        running = getattr(state, "status", "unknown") == "running"
+        vps = self.bot.store.get(self.vps_name)
+        has_sessions = bool(vps.live_sessions) if vps is not None else False
         for child in self.children:
             if not isinstance(child, discord.ui.Button):
                 continue
-            if child.custom_id.endswith(":new") or child.custom_id.endswith(":stats"):
+            key = (child.custom_id or "").rsplit(":", 1)[-1]
+            if key in {"start", "stats"}:
                 child.disabled = not running
-            elif child.custom_id.endswith(":sessions"):
-                child.disabled = suspended
-            elif child.custom_id.endswith(":power"):
-                if suspended:
-                    child.label = "RESUME"
-                    child.style = discord.ButtonStyle.success
-                    child.emoji = icon("running")
-                else:
-                    child.label = "SUSPEND"
-                    child.style = discord.ButtonStyle.danger
-                    child.emoji = icon("suspended")
+            elif key in {"stop", "restart"}:
+                child.disabled = not (running and has_sessions)
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         vps = self.bot.store.get(self.vps_name)
@@ -673,13 +644,13 @@ class ManageView(discord.ui.View):
         if vps is None:
             return
         state = await self.bot.docker.probe(vps)
-        if stats is None and state.status == "running" and not vps.is_suspended:
+        if stats is None and state.status == "running":
             try:
                 stats = await self.bot.docker.guest_stats(vps)
             except Exception:  # noqa: BLE001 - stats are best effort
                 stats = None
         embed = vps_manage_embed(vps, state, self.bot.settings, stats)
-        self.apply_state(state, suspended=vps.is_suspended)
+        self.apply_state(state)
         try:
             await interaction.message.edit(embed=embed, view=self)
         except (discord.HTTPException, AttributeError):
@@ -692,24 +663,26 @@ class ManageView(discord.ui.View):
         except (discord.Forbidden, discord.HTTPException):
             return False
 
-    def _suspended_note(self) -> str:
-        return (
-            f"{icon('lock')} **VPS suspended.** A frozen machine cannot be reached - "
-            "press RESUME first."
-        )
+    async def _stop_all(self, vps: VPS) -> int:
+        """Close every sshx session on the machine and forget them."""
+        count = len(vps.live_sessions)
+        for session in vps.live_sessions:
+            try:
+                await self.bot.docker.stop_session(vps, session.pid)
+            except Exception:  # noqa: BLE001 - best effort
+                pass
+        await self.bot.store.drop_sessions(vps.name, keep=[])
+        return count
 
     # -------------------------------------------------------------- terminal
     @discord.ui.button(
-        label="NEW TERMINAL", emoji=icon("laptop"), style=discord.ButtonStyle.primary, row=0
+        label="SSHX START", emoji=icon("laptop"), style=discord.ButtonStyle.primary, row=0
     )
     async def new_terminal(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
-            return
-        if vps.is_suspended:
-            await interaction.followup.send(self._suspended_note(), ephemeral=True)
             return
         try:
             session_id, url, pid = await self.bot.docker.start_session(
@@ -728,7 +701,7 @@ class ManageView(discord.ui.View):
             pid=pid,
         )
         await self.bot.store.add_session(vps.name, session)
-        self.bot.limit_sessions(vps)
+        await self.bot.limit_sessions(vps)
         fresh = self.bot.store.get(vps.name) or vps
         sent = await self._dm(interaction.user, terminal_embed(fresh, url, session))
         note = (
@@ -749,9 +722,6 @@ class ManageView(discord.ui.View):
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
-        if vps.is_suspended:
-            await interaction.followup.send(self._suspended_note(), ephemeral=True)
-            return
         try:
             stats = await self.bot.docker.guest_stats(vps)
         except Exception as exc:  # noqa: BLE001
@@ -764,89 +734,59 @@ class ManageView(discord.ui.View):
         )
         await self.refresh(interaction, stats)
 
-    # -------------------------------------------------------------- sessions
+    # ------------------------------------------------------------- sshx stop
     @discord.ui.button(
-        label="SESSIONS", emoji=icon("link"), style=discord.ButtonStyle.secondary, row=0
+        label="SSHX STOP", emoji=icon("stop"), style=discord.ButtonStyle.secondary, row=0
     )
-    async def sessions_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def stop_terminals(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
-        if vps.is_suspended:
-            await interaction.followup.send(self._suspended_note(), ephemeral=True)
-            return
-        await interaction.followup.send(embed=sessions_embed(vps), ephemeral=True)
-
-    # ----------------------------------------------------------------- power
-    @discord.ui.button(
-        label="SUSPEND", emoji=icon("suspended"), style=discord.ButtonStyle.danger, row=1
-    )
-    async def power_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        await interaction.response.defer(ephemeral=True, thinking=True)
-        vps = self.bot.store.get(self.vps_name)
-        if vps is None:
-            await interaction.followup.send("This machine no longer exists.", ephemeral=True)
-            return
-
-        if vps.is_suspended or button.label == "RESUME":
-            try:
-                await self.bot.docker.resume(vps)
-            except Exception as exc:  # noqa: BLE001
-                await interaction.followup.send(
-                    embed=error_embed("Could not resume", str(exc)), ephemeral=True
-                )
-                return
-            await self.bot.store.update(
-                vps.name, state="running", suspend_reason="", suspended_at=None
-            )
-            self.bot.schedule_recovery(vps.name)
-            await interaction.followup.send(
-                f"{icon('running')} Machine running again.", ephemeral=True
-            )
-        else:
-            try:
-                await self.bot.docker.suspend(vps)
-            except Exception as exc:  # noqa: BLE001
-                await interaction.followup.send(
-                    embed=error_embed("Could not suspend", str(exc)), ephemeral=True
-                )
-                return
-            await self.bot.store.update(
-                vps.name,
-                state="suspended",
-                suspend_reason=f"suspended by {interaction.user}",
-                suspended_at=utcnow().isoformat(),
-            )
-            await interaction.followup.send(
-                f"{icon('suspended')} Machine frozen with `incus freeze`. "
-                "Memory and disk are kept - press RESUME to continue.",
-                ephemeral=True,
-            )
+        count = await self._stop_all(vps)
+        await interaction.followup.send(
+            f"{icon('ok')} Closed **{count}** terminal(s).", ephemeral=True
+        )
         await self.refresh(interaction, stats={})
 
-    # --------------------------------------------------------------- restart
+    # ---------------------------------------------------------- sshx restart
     @discord.ui.button(
-        label="RESTART", emoji=icon("refresh"), style=discord.ButtonStyle.primary, row=1
+        label="SSHX RESTART", emoji=icon("refresh"), style=discord.ButtonStyle.primary, row=0
     )
-    async def restart_button(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+    async def restart_terminals(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         await interaction.response.defer(ephemeral=True, thinking=True)
         vps = self.bot.store.get(self.vps_name)
         if vps is None:
             await interaction.followup.send("This machine no longer exists.", ephemeral=True)
             return
+        await self._stop_all(vps)
         try:
-            await self.bot.docker.restart(vps)
+            session_id, url, pid = await self.bot.docker.start_session(
+                vps, opened_by=interaction.user.id
+            )
         except Exception as exc:  # noqa: BLE001
             await interaction.followup.send(
-                embed=error_embed("Could not restart", str(exc)), ephemeral=True
+                embed=error_embed("Restart failed", str(exc)), ephemeral=True
             )
             return
-        await self.bot.store.update(vps.name, state="running", suspend_reason="", suspended_at=None)
-        self.bot.schedule_recovery(vps.name)
-        await interaction.followup.send(f"{icon('refresh')} Machine restarted.", ephemeral=True)
-        await self.refresh(interaction, stats={})
+        session = Session(
+            id=session_id,
+            url=url,
+            started_at=utcnow().isoformat(),
+            opened_by=interaction.user.id,
+            pid=pid,
+        )
+        await self.bot.store.add_session(vps.name, session)
+        fresh = self.bot.store.get(vps.name) or vps
+        sent = await self._dm(interaction.user, terminal_embed(fresh, url, session))
+        note = (
+            f"{icon('refresh')} Terminal restarted: `{session_id}` sent to your DMs."
+            if sent
+            else f"{icon('refresh')} Terminal restarted: {url}\n-# your DMs are closed"
+        )
+        await interaction.followup.send(note, ephemeral=True)
+        await self.refresh(interaction)
 
     # --------------------------------------------------------------- refresh
     @discord.ui.button(
@@ -863,8 +803,8 @@ def machine_list_embed(vps_list: list[VPS], *, prefix: str, owner: discord.abc.U
     lines = []
     for index, vps in enumerate(vps_list, start=1):
         state = (
-            f"{icon('suspended')} suspended"
-            if vps.is_suspended
+            f"{icon('off')} **{vps.name}** offline"
+            if vps.state == "off"
             else f"{icon('running')} **{vps.name}**"
         )
         lines.append(
@@ -878,7 +818,7 @@ def machine_list_embed(vps_list: list[VPS], *, prefix: str, owner: discord.abc.U
             f"You can deploy as many machines as you like - there is no limit.\n{RULE}\n"
             + "\n".join(lines)
         ),
-        color=COLOR_BRAND,
+        color=accent(),
     )
     embed.set_footer(text="Pick one from the menu below, or pass its name to manage")
     return _brand(embed, thumbnail=False)
@@ -914,24 +854,6 @@ def spec_change_embed(vps: VPS, ram: int, cores: int, disk: int) -> discord.Embe
     return _brand(embed, thumbnail=False)
 
 
-def password_embed(vps: VPS) -> discord.Embed:
-    """Root password - DM only, never in a channel."""
-    embed = discord.Embed(
-        title=f"{icon('key')}  Credentials · {vps.name}",
-        description=(
-            f"`{RULE}`\n"
-            f"**user** `root`\n"
-            f"**password** `{vps.root_pass}`\n"
-            f"`{RULE}`\n"
-            "-# this message is only in your DMs - never share it"
-        ),
-        color=COLOR_WARN,
-    )
-    embed.add_field(name="Prompt", value=f"`{vps.prompt}`", inline=True)
-    embed.add_field(name="OS", value=get_distro(vps.distro).label, inline=True)
-    return _brand(embed)
-
-
 class VPSPickerView(discord.ui.View):
     """Pick one of several machines - a member may own as many as they like."""
 
@@ -946,7 +868,7 @@ class VPSPickerView(discord.ui.View):
                 label=vps.name[:100],
                 value=vps.name,
                 description=f"{plan_line(vps)} · {distro_label(vps.distro)}"[:100],
-                emoji=icon("suspended") if vps.is_suspended else icon("running"),
+                emoji=icon("off") if vps.state == "off" else icon("running"),
             )
             for vps in vps_list[:25]
         ]
@@ -1094,6 +1016,8 @@ __all__ = [
     "COLOR_WARN",
     "ConfirmView",
     "DeployAnimator",
+    "accent",
+    "configure",
     "ManageView",
     "RULE",
     "VPSPickerView",
@@ -1105,18 +1029,16 @@ __all__ = [
     "info_embed",
     "machine_list_embed",
     "ok_embed",
-    "password_embed",
     "plan_line",
     "progress_bar",
+    "recovered_embed",
     "ram_text",
     "sessions_embed",
     "spec_change_embed",
     "set_brand_icon",
-    "set_brand_name",
     "state_style",
     "stats_block",
     "stats_embed",
-    "suspended_embed",
     "terminal_embed",
     "vps_manage_embed",
     "vps_ready_embed",

@@ -1,7 +1,9 @@
-"""Miracle VM — Discord-managed Incus Linux system containers with SSHX.
+"""Miracle VM1 — a Discord front end for Docker-managed KVM virtual machines.
 
-Containers share the host kernel; they are not KVM virtual machines. Docker
-and KVM are not used by the active VPS engine.
+Every machine is one container built from a QEMU-in-Docker image, so the guest
+has its own kernel, disk, RAM and CPU (and `free -h` / `df -h` / `neofetch`
+report *its* specs, never the host's).  The bot talks to Docker on the host and
+runs sshx inside the guest - there is no web panel and no SSH access for users.
 """
 
 from __future__ import annotations
@@ -15,9 +17,9 @@ from discord.ext import commands
 
 from core import emoji
 from core.config import Settings
-from core.incus_manager import IncusManager, VPSRuntimeError
+from core.docker_manager import DockerManager, VPSRuntimeError
 from core.store import Store, VPS
-from core.ui import ManageView, error_embed, set_brand_icon
+from core.ui import ManageView, configure, error_embed, set_brand_icon
 from core.utils import utcnow
 
 log = logging.getLogger("miracle")
@@ -40,17 +42,18 @@ class MiracleVM(commands.Bot):
         )
         self.settings = settings
         self.store = Store(settings.data_dir / "data.json")
-        self.docker = IncusManager(settings)
+        self.docker = DockerManager(settings)
         self.started_at = utcnow()
         self.engine_version = "unavailable"
         self._recovery: set[asyncio.Task] = set()
 
     # ------------------------------------------------------------- lifecycle
     async def setup_hook(self) -> None:
+        configure(self.settings)
         emoji.check()
         await self.store.load()
         self.engine_version = await self.docker.version()
-        log.info("Incus engine: %s", self.engine_version)
+        log.info("Docker engine: %s", self.engine_version)
         for problem in await self.docker.diagnose():
             log.warning("Engine problem: %s", problem)
 
@@ -64,7 +67,7 @@ class MiracleVM(commands.Bot):
         for vps in self.store.all():
             try:
                 view = ManageView(self, vps.name)
-                view.apply_state(None, suspended=vps.is_suspended)
+                view.apply_state(None)
                 self.add_view(view)
                 restored += 1
             except ValueError:
@@ -75,9 +78,7 @@ class MiracleVM(commands.Bot):
         user = self.user
         log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
         if user is not None:
-            set_brand_icon(self.store.meta_get("brand_logo") or user.display_avatar.url)
-            from core.ui import set_brand_name
-            set_brand_name(self.store.meta_get("brand_name") or "Miracle VM1")
+            set_brand_icon(user.display_avatar.url)
         # A host reboot stops nothing (the container restarts itself), but the
         # guest still needs its hostname and sshx again.
         for vps in self.store.all():
@@ -86,7 +87,8 @@ class MiracleVM(commands.Bot):
         try:
             await self.change_presence(
                 activity=discord.Activity(
-                    type=discord.ActivityType.watching, name="the machine fleet · >help"
+                    type=discord.ActivityType.watching,
+                    name=f"the machine fleet · {self.settings.prefix}help",
                 )
             )
         except discord.HTTPException:
@@ -115,7 +117,7 @@ class MiracleVM(commands.Bot):
         await self.store.drop_sessions(vps.name, keep=keep)
         return len(doomed)
 
-    # ------------------------------------------------------------------ panel
+    # ---------------------------------------------------------------- logging
     @property
     def log_path(self):
         """The file the bot logs to (`data/miracle.log`)."""

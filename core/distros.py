@@ -1,6 +1,10 @@
 """The operating systems the bot can deploy.
 
-Incus launches official Debian/Ubuntu system-container images. Containers share the host kernel; resource limits are configured through Incus.
+Images are built from the **official distribution cloud images**
+(cloud.debian.org / cloud-images.ubuntu.com) by `scripts/build-images.sh`, and
+carry the official QEMU guest agent + cloud-init setup so the container boots a
+real, unmodified virtual machine.  Inside the guest `free -h`, `df -h` and
+`neofetch` report the machine's own RAM, disk and CPU - never the host's.
 
 Each distro carries a **list** of candidate tags.  The official image comes
 first; if it has not been built yet the bot falls back to the older registry
