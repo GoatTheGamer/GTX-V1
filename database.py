@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS meta (
 
 COLUMNS = {
     "owner_id", "owner_name", "label", "container", "ssh_user", "password",
-    "ram", "cores", "disk", "port", "ip", "backend", "sshx_url", "status",
+    "ram", "cores", "disk",     "port", "ip", "backend", "sshx_url", "status", "ports",
     "created_at", "expires_at",
 }
 
@@ -58,6 +58,7 @@ MIGRATIONS = {
     "ip": "TEXT NOT NULL DEFAULT ''",
     "backend": "TEXT NOT NULL DEFAULT 'docker'",
     "sshx_url": "TEXT NOT NULL DEFAULT ''",
+    "ports": "TEXT NOT NULL DEFAULT ''",
 }
 
 # Columns used by every INSERT. If one is missing, the table is rebuilt.

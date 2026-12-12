@@ -358,6 +358,35 @@ async def docker_cycle():
 
 asyncio.run(docker_cycle())
 
+# ------------------------------------------------------ deploy command
+section("Docker deploy command")
+from docker_backend import DockerBackend   # noqa: E402
+
+deploy_row = db.get(1)
+deploy_backend = DockerBackend(db)
+args = deploy_backend._run_args(deploy_row, 6144, 4, 80)
+run_text = " ".join(args)
+check("the VPS image is hopingboyz/debian13vm",
+      args[-1] == "hopingboyz/debian13vm", args[-1])
+check("no command replaces the image start", "sleep" not in args)
+check("docker run keeps the restart policy", "unless-stopped" in args)
+check("docker run sets RAM", "RAM=6144" in args)
+check("docker run sets CPU", "CPU=4" in args)
+check("docker run sets DISK", "DISK=80" in args)
+check("docker run sets the root password", "ROOT_PASS=pw-0" in args)
+check("docker run sets the VNC password", "VNC_PASS=pw-0" in args)
+check("docker run sets the brand", "BRAND_NAME=Debian" in args)
+check("docker run publishes 6080, 2222 and 8006",
+      ":6080" in run_text and ":2222" in run_text and ":8006" in run_text)
+check("docker run mounts the /vm volume", "_data:/vm" in run_text)
+check("docker run uses the random IPv4", "--ip 78.23.0.10" in run_text)
+check("docker run limits the memory", "6144m" in run_text)
+check("docker run publishes three different host ports",
+      len(set(str(db.get(1)["ports"]).split(","))) == 3,
+      str(db.get(1)["ports"]))
+second_args = deploy_backend._run_args(db.get(1), 6144, 4, 80)
+check("the host ports stay the same on a restart", second_args == args)
+
 # ------------------------------------------------------------ QEMU VPS
 section("QEMU VPS lifecycle")
 
@@ -435,6 +464,13 @@ except Exception as exc:  # pragma: no cover
 else:
     check("discord.py is installed", True)
 
+    import bot as bot_module
+
+    lock, problem = bot_module.take_instance_lock()
+    check("the bot takes a single instance lock", lock is not None, problem)
+    second_lock, _reason = bot_module.take_instance_lock()
+    check("a second bot copy is refused", second_lock is None)
+
     class FakeMessage:
         def __init__(self):
             self.id = 123456789
@@ -506,6 +542,18 @@ else:
         final = ctx2.sent[-1].embed
         check("<sshx gives the sshx.io link",
               final is not None and "https://sshx.io/s/" in str(final.fields))
+
+        # A double click must not make a second VPS.
+        key = (FakeAuthor().id, FakeMember.id)
+        cog._busy.add(key)
+        try:
+            ctx3 = FakeCtx(bot, FakeAuthor())
+            await cog.create.callback(cog, ctx3, FakeMember(), 512, 1, 6)
+        finally:
+            cog._busy.discard(key)
+        check("a second <create for the same user is refused",
+              len(bot.db.vps_of(FakeMember.id)) == 1,
+              str(len(bot.db.vps_of(FakeMember.id))))
 
     asyncio.run(command_flow())
 

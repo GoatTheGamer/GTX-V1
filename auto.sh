@@ -153,11 +153,11 @@ else
 fi
 
 # -------------------------------------------------------------- docker
-step "Docker (fallback backend)"
+step "Docker (the VPS image)"
 if command -v docker >/dev/null 2>&1; then
   say "Docker is already installed: $(docker --version 2>/dev/null || echo unknown)"
 else
-  warn "Docker is used when KVM is not available."
+  warn "Every VPS is a Docker container, so Docker is required."
   if confirm "Install Docker now?"; then
     if command -v curl >/dev/null 2>&1; then
       curl -fsSL https://get.docker.com | sh
@@ -171,6 +171,16 @@ fi
 if command -v systemctl >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
   # Start the Docker engine only. The bot itself does not use systemd.
   systemctl enable --now docker >/dev/null 2>&1 || true
+fi
+
+VPS_IMAGE="hopingboyz/debian13vm"
+if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+  info "Pulling the VPS image ${VPS_IMAGE} (first time only, it is large)..."
+  docker pull "${VPS_IMAGE}" >/dev/null 2>&1 \
+    && say "VPS image is ready: ${VPS_IMAGE}" \
+    || warn "Could not pull ${VPS_IMAGE} now. The bot pulls it at the first <create."
+else
+  warn "Docker is not running yet. Start it, then pull ${VPS_IMAGE}."
 fi
 
 # ----------------------------------------------------------- virtualenv
@@ -217,7 +227,7 @@ if [ "$write_env" -eq 1 ]; then
   done
   BOT_NAME="$(ask 'Bot name' 'GoatTheBot')"
   PREFIX="$(ask 'Command prefix' '<')"
-  VPS_BACKEND="$(ask 'VPS backend: auto, qemu or docker' 'auto')"
+  VPS_BACKEND="$(ask 'VPS backend: docker, qemu or auto' 'docker')"
   NET_SUBNET="$(ask 'IPv4 network for the VPS (random last part)' '78.23.0.0/24')"
   PUBLIC_IP="$(ask 'Public IP of this node (empty = auto detect)' '')"
   LOG_CHANNEL_ID="$(ask 'Log channel ID (0 = off)' '0')"
@@ -248,6 +258,15 @@ IP_RANGE_LOW=4
 IP_RANGE_HIGH=239
 DOCKER_NETWORK=goatthebot-net
 
+# every VPS is one container of this image (KVM inside the container)
+DOCKER_IMAGE=hopingboyz/debian13vm
+DOCKER_BRAND_NAME=Debian
+DOCKER_BRAND_VERSION=13
+DOCKER_VNC_PORT=6080
+DOCKER_SSH_PORT=2222
+DOCKER_WEB_PORT=8006
+DOCKER_VOLUME_DIR=/vm
+
 # KVM / QEMU
 QEMU_BINARY=qemu-system-x86_64
 QEMU_IMG=qemu-img
@@ -256,7 +275,7 @@ QEMU_BOOT_TIMEOUT=120
 QEMU_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
 
 # sshx.io is the only way in
-SSHX_WAIT_SECONDS=40
+SSHX_WAIT_SECONDS=60
 SSHX_VERIFY_LINK=1
 
 DEFAULT_RAM=${DEFAULT_RAM}
@@ -277,7 +296,7 @@ SSH_CONTAINER_PORT=2222
 
 VPS_TTL_DAYS=30
 RENEW_DAYS=30
-DOCKER_IMAGE=debian:12-slim
+SINGLE_INSTANCE=1
 EOF
   chmod 600 .env
   say ".env written."
@@ -299,6 +318,17 @@ stop_running() {
 }
 
 stop_running
+
+# A second copy started by hand would answer every command twice.
+for other in $(pgrep -f 'python3?.*bot\.py' 2>/dev/null || true); do
+  [ "${other}" = "$$" ] && continue
+  if [ "$(readlink -f "/proc/${other}/cwd" 2>/dev/null || true)" = "${DIR}" ]; then
+    info "Stopping an extra bot copy (PID ${other})..."
+    kill "${other}" 2>/dev/null || true
+  fi
+done
+sleep 1
+
 nohup .venv/bin/python bot.py >> logs/bot.log 2>&1 &
 echo $! > data/bot.pid
 sleep 4

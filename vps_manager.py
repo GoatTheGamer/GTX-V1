@@ -7,8 +7,9 @@ both:
   * Docker   : a small container that runs an SSH server
 
 Every VPS gets one random IPv4 address from NET_SUBNET, and users reach it
-only through an sshx.io link. VPS_BACKEND picks the backend: auto uses QEMU
-when /dev/kvm is ready, otherwise Docker.
+only through an sshx.io link. VPS_BACKEND picks the backend: docker (the
+main way, one container per VPS), qemu, or auto (docker when Docker is
+ready, otherwise QEMU).
 """
 import asyncio
 import logging
@@ -37,11 +38,11 @@ class VPSManager:
         choice = config.VPS_BACKEND
         if choice in ("qemu", "kvm"):
             self.selected = self.qemu
-        elif choice == "docker":
+        elif choice in ("docker", "container"):
             self.selected = self.docker
         else:
-            self.selected = (self.qemu if await self.qemu.available()
-                             else self.docker)
+            self.selected = (self.docker if await self.docker.available()
+                             else self.qemu)
         log.info("VPS backend: %s", self.selected.title)
         return self.selected
 
@@ -100,7 +101,7 @@ class VPSManager:
                 raise RuntimeError(
                     "KVM is not ready on this node: {0}.\n"
                     "Set `VPS_BACKEND=docker` in .env to use Docker "
-                    "containers.".format(self.qemu.reason()))
+                    "containers instead.".format(self.qemu.reason()))
             raise RuntimeError("Docker is not running on this node.")
 
         key = node.pick(10).lower()

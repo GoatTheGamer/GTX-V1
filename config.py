@@ -69,10 +69,10 @@ INVITE_PERMISSIONS = _int("INVITE_PERMISSIONS", 8)
 DB_PATH = Path(_str("DB_PATH", str(BASE_DIR / "data" / "goatthebot.db")))
 
 # ---------------------------------------------------------------- backend
-# auto  : KVM/QEMU when /dev/kvm exists, otherwise Docker
-# qemu  : always QEMU with KVM (fails with a clear message if no KVM)
-# docker: always Docker containers
-VPS_BACKEND = (_str("VPS_BACKEND", "auto") or "auto").lower()
+# docker: the main way: one container per VPS, with KVM inside
+# qemu  : QEMU on the host, no Docker
+# auto  : docker when Docker is ready, otherwise QEMU
+VPS_BACKEND = (_str("VPS_BACKEND", "docker") or "docker").lower()
 
 # ------------------------------------------------------------- networking
 # Every VPS gets one random IPv4 address from this network.
@@ -95,7 +95,7 @@ DOCKER_NETWORK = _str("DOCKER_NETWORK", "goatthebot-net")
 # Access is only through sshx. The bot installs and starts sshx inside the
 # VPS and gives the user the https://sshx.io/s/... link.
 SSHX_INSTALL_URL = _str("SSHX_INSTALL_URL", "https://sshx.io/get")
-SSHX_WAIT_SECONDS = _int("SSHX_WAIT_SECONDS", 40)
+SSHX_WAIT_SECONDS = _int("SSHX_WAIT_SECONDS", 60)
 SSHX_VERIFY_LINK = _bool("SSHX_VERIFY_LINK", True)
 
 # ------------------------------------------------------------- QEMU / KVM
@@ -117,7 +117,18 @@ DEFAULT_RAM = _int("DEFAULT_RAM", 1024)          # megabytes
 DEFAULT_CORES = _int("DEFAULT_CORES", 1)         # cpus
 DEFAULT_DISK = _int("DEFAULT_DISK", 10)          # gigabytes
 DEFAULT_USER = _str("DEFAULT_USER", "root")
-DOCKER_IMAGE = _str("DOCKER_IMAGE", "debian:12-slim")
+
+# The VPS image. Each VPS is one container of this image, and the image
+# boots a full Debian machine with KVM inside the container.
+DOCKER_IMAGE = _str("DOCKER_IMAGE", "hopingboyz/debian13vm")
+DOCKER_BRAND_NAME = _str("DOCKER_BRAND_NAME", "Debian")
+DOCKER_BRAND_VERSION = _str("DOCKER_BRAND_VERSION", "13")
+DOCKER_VNC_PORT = _int("DOCKER_VNC_PORT", 6080)      # inside the container
+DOCKER_SSH_PORT = _int("DOCKER_SSH_PORT", 2222)      # inside the container
+DOCKER_WEB_PORT = _int("DOCKER_WEB_PORT", 8006)      # inside the container
+DOCKER_VOLUME_DIR = _str("DOCKER_VOLUME_DIR", "/vm")
+# Only one bot process may use the database at a time.
+SINGLE_INSTANCE = _bool("SINGLE_INSTANCE", True)
 
 # Limits
 MAX_VPS_PER_USER = _int("MAX_VPS_PER_USER", 1)

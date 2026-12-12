@@ -116,16 +116,32 @@ Aliases: `<list`, `<myvps`, `<servers`, `<panel`, `<control`, `<ssh`,
 6. The bot installs sshx inside the VM and starts it detached
 7. You get `https://sshx.io/s/...` and a full root shell in the browser
 
-### Docker (fallback, no KVM needed)
+### Docker (main way)
 
-1. Random IPv4 from the same pool, on the `goatthebot-net` network
-2. One Debian container per VPS with RAM, CPU and disk limits
-3. The bot installs sshx inside the container and starts it detached
-4. You get the same sshx.io link
+Every VPS is one container of `DOCKER_IMAGE` (`hopingboyz/debian13vm` by
+default). The bot runs the same command as the image author:
 
-`VPS_BACKEND=auto` picks QEMU when KVM is ready and Docker when it is not.
-Set `VPS_BACKEND=qemu` to require KVM, or `VPS_BACKEND=docker` to force
-Docker.
+```bash
+docker run -d --name <vps> --restart unless-stopped \
+  --device /dev/kvm -p <a>:6080 -p <b>:2222 -p <c>:8006 \
+  -v <vps>_data:/vm -e RAM=<ram> -e CPU=<cores> -e DISK=<disk> \
+  -e ROOT_PASS=<password> -e VNC_PASS=<password> \
+  -e BRAND_NAME=Debian -e BRAND_VERSION=13 hopingboyz/debian13vm
+```
+
+The bot fills in the name, three free ports and a random password. The
+container also gets a random IPv4 from the `goatthebot-net` network, and
+the bot installs sshx inside it.
+
+`VPS_BACKEND=docker` is the default. Set `VPS_BACKEND=qemu` to use QEMU on
+the host instead, or `VPS_BACKEND=auto` to use Docker when Docker is ready
+and QEMU when it is not.
+
+## One bot per folder
+
+The bot takes a lock file (`data/bot.lock`). A second copy exits at once.
+Two copies would answer every command twice and could make two VPS for one
+`<create`. `bash stop.sh` also stops a copy that was started by hand.
 
 ## Access: sshx only
 
@@ -177,14 +193,17 @@ The bot needs `/var/run/docker.sock` for the Docker backend and
 | `OWNER_ID` | empty | Your Discord user ID |
 | `BOT_NAME` | `GoatTheBot` | Name in embeds |
 | `PREFIX` | `<` | Command prefix |
-| `VPS_BACKEND` | `auto` | `auto`, `qemu` or `docker` |
+| `VPS_BACKEND` | `docker` | `docker`, `qemu` or `auto` |
 | `NET_SUBNET` | `78.23.0.0/24` | Pool for the random IPv4 |
 | `IP_RANGE_LOW` / `IP_RANGE_HIGH` | `4` / `239` | Last part range |
 | `MAX_VPS_PER_USER` | `1` | VPS limit per user |
 | `VPS_TTL_DAYS` | `30` | Life of a new VPS |
 | `RENEW_DAYS` | `30` | Days added by a renewal |
-| `SSHX_WAIT_SECONDS` | `40` | Time to wait for the sshx link |
-| `DOCKER_IMAGE` | `debian:12-slim` | Base image for containers |
+| `SSHX_WAIT_SECONDS` | `60` | Time to wait for the sshx link |
+| `DOCKER_IMAGE` | `hopingboyz/debian13vm` | Image of every VPS |
+| `DOCKER_VNC_PORT` | `6080` | Console port inside the container |
+| `DOCKER_SSH_PORT` | `2222` | Port 2222 inside the container |
+| `DOCKER_WEB_PORT` | `8006` | Web panel port inside the container |
 
 ## Files
 
@@ -221,9 +240,13 @@ If `bot.log` still shows this error, look at these lines: they show the
 exact path the bot uses. Start the bot from its own folder with
 `bash stop.sh && bash start.sh`, so only one copy uses one database.
 
-**`<create` says the backend is not ready.** The host has no `/dev/kvm`.
-Set `VPS_BACKEND=docker` in `.env` and restart the bot, or choose a host
-that offers nested virtualisation.
+**`<create` says the backend is not ready.** Docker must be installed and
+running. Check with `docker info`. For the QEMU backend the host also needs
+`/dev/kvm`.
+
+**One command answers twice, or `<create` makes two VPS.** Two bot copies
+ran at the same time. Run `bash stop.sh`, then `bash start.sh`. The bot now
+refuses to start twice from the same folder.
 
 **`/dev/kvm: permission denied`.** Run the bot as root, or add the user to
 group `kvm`: `usermod -aG kvm "$USER"`.

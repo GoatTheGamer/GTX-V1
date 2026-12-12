@@ -5,7 +5,9 @@ Run with:  python3 bot.py
 Install with:  bash auto.sh
 """
 import asyncio
+import fcntl
 import logging
+import os
 import sys
 
 import discord
@@ -24,6 +26,35 @@ logging.basicConfig(
 log = logging.getLogger("goatthebot")
 
 EXTENSIONS = ("cogs.core", "cogs.vps", "cogs.admin")
+LOCK_PATH = config.BASE_DIR / "data" / "bot.lock"
+_LOCK = None
+
+
+def take_instance_lock():
+    """Allow one bot per folder.
+
+    Two copies would answer every command twice and could make two VPS
+    for one <create. Returns (handle, "") on success and (None, reason)
+    when another copy already holds the lock.
+    """
+    global _LOCK
+    try:
+        LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+        handle = open(LOCK_PATH, "w")
+    except OSError as exc:
+        return None, "cannot create the lock file: {0}".format(exc)
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        handle.close()
+        return None, ""
+    try:
+        handle.write(str(os.getpid()))
+        handle.flush()
+    except OSError:
+        pass
+    _LOCK = handle
+    return handle, ""
 
 ACTIVITY_KIND = {
     "watching": discord.ActivityType.watching,
@@ -212,6 +243,14 @@ def main():
         sys.exit(1)
     if not config.OWNER_ID:
         print("Warning: OWNER_ID is not set. Owner commands will not work.")
+    lock, problem = take_instance_lock()
+    if lock is None:
+        if problem:
+            print(problem)
+        else:
+            print("Another copy of the bot already runs in this folder.")
+            print("Stop it with: bash stop.sh")
+        sys.exit(0)
     bot = GoatTheBot()
     try:
         bot.run(config.TOKEN, log_handler=None)

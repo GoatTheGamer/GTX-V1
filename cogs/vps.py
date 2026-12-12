@@ -217,6 +217,9 @@ class VPS(commands.Cog):
 
     def __init__(self, bot):
         self.bot = bot
+        # One create per (admin, member) at a time: a double click must not
+        # make two VPS.
+        self._busy = set()
 
     # ------------------------------------------------------------- helpers
     async def _rows_for(self, ctx, member):
@@ -315,6 +318,18 @@ class VPS(commands.Cog):
         cores = cores or config.DEFAULT_CORES
         disk = disk or config.DEFAULT_DISK
 
+        key = (ctx.author.id, member.id)
+        if key in self._busy:
+            return await ctx.send(embed=warn(
+                "A VPS for {0} is already being built.\nWait for it to "
+                "finish.".format(member.mention)))
+        self._busy.add(key)
+        try:
+            await self._create_now(ctx, member, ram, cores, disk)
+        finally:
+            self._busy.discard(key)
+
+    async def _create_now(self, ctx, member, ram, cores, disk):
         if not await self.bot.vps.available():
             summary = await self.bot.vps.node_summary()
             return await ctx.send(embed=fail(

@@ -1,10 +1,14 @@
 """Docker backend: one container per VPS, with its own IPv4 address.
 
-The container runs a small Debian system. Users reach it only through
-sshx, so no SSH server is needed inside the container.
+Each VPS is one container of DOCKER_IMAGE (hopingboyz/debian13vm by
+default). That image boots a full Debian machine with KVM inside the
+container, so the container needs /dev/kvm, RAM, CPU and disk settings.
+
+Users reach the machine through sshx only.
 """
 import asyncio
 import logging
+import os
 
 import config
 import node
@@ -74,23 +78,63 @@ class DockerBackend:
         return code == 0 and out.strip().lower() == "true"
 
     # ----------------------------------------------------------- lifecycle
+    def _host_ports(self, row):
+        """Three free host ports: console, SSH and web panel of the VM."""
+        raw = (row.get("ports") or "").strip()
+        parts = [p.strip() for p in raw.split(",") if p.strip().isdigit()]
+        if len(parts) == 3:
+            return parts
+        used = set(self.db.used_ports()) | {row["port"]}
+        ports = []
+        for _ in range(3):
+            while True:
+                port = node.free_port(self.db)
+                if port not in used:
+                    break
+            used.add(port)
+            ports.append(str(port))
+        text = ",".join(ports)
+        self.db.update(row["id"], ports=text)
+        try:
+            row["ports"] = text
+        except Exception:
+            pass
+        return ports
+
     def _run_args(self, row, a_ram, a_cores, a_disk):
+        """The docker run command for one VPS, like the image README shows."""
+        name = row["container"]
+        host_vnc, host_ssh, host_web = self._host_ports(row)
         args = [
             "run", "-d",
-            "--name", row["container"],
+            "--name", name,
             "--label", "goatthebot.managed=true",
             "--label", "goatthebot.owner={0}".format(row["owner_id"]),
             "--restart", "unless-stopped",
-            "--hostname", row["container"],
+            "--hostname", name,
+            "--network", config.DOCKER_NETWORK,
+            "--ip", row["ip"],
             "--cpus", str(a_cores),
             "--memory", "{0}m".format(a_ram),
             "--memory-swap", "{0}m".format(a_ram),
-            "--network", config.DOCKER_NETWORK,
-            "--ip", row["ip"],
+            "-p", "{0}:{1}".format(host_vnc, config.DOCKER_VNC_PORT),
+            "-p", "{0}:{1}".format(host_ssh, config.DOCKER_SSH_PORT),
+            "-p", "{0}:{1}".format(host_web, config.DOCKER_WEB_PORT),
+            "-v", "{0}_data:{1}".format(name, config.DOCKER_VOLUME_DIR),
+            "-e", "RAM={0}".format(a_ram),
+            "-e", "CPU={0}".format(a_cores),
+            "-e", "DISK={0}".format(a_disk or 0),
+            "-e", "ROOT_PASS={0}".format(row["password"]),
+            "-e", "VNC_PASS={0}".format(row["password"]),
+            "-e", "BRAND_NAME={0}".format(config.DOCKER_BRAND_NAME),
+            "-e", "BRAND_VERSION={0}".format(config.DOCKER_BRAND_VERSION),
         ]
+        if os.path.exists("/dev/kvm"):
+            args += ["--device", "/dev/kvm"]
         if a_disk:
             args += ["--storage-opt", "size={0}G".format(a_disk)]
-        args += [config.DOCKER_IMAGE, "sleep", "infinity"]
+        # No command after the image name: the image starts the VM itself.
+        args.append(config.DOCKER_IMAGE)
         return args
 
     async def _start_container(self, row, a_ram, a_cores, a_disk):
@@ -154,6 +198,8 @@ class DockerBackend:
 
     async def destroy(self, row):
         await self._docker("rm", "-f", row["container"], timeout=120)
+        await self._docker("volume", "rm", "-f",
+                           "{0}_data".format(row["container"]), timeout=60)
         self.db.delete(row["id"])
 
     async def reinstall(self, row):
@@ -190,6 +236,27 @@ class DockerBackend:
         return self.db.update(row["id"], status=status)
 
     # ---------------------------------------------------------------- sshx
+    async def _start_sshx(self, row):
+        """Start sshx in the background with `docker exec -d`.
+
+        A detached exec keeps the sshx process alive after the bot's
+        command returns, so the sshx.io link stays open.
+        """
+        script = (
+            node.sshx_prelude() +
+            'BIN="$(command -v sshx 2>/dev/null || echo /usr/local/bin/sshx)"; '
+            '[ -x "$BIN" ] || { echo SSHX_MISSING; exit 1; }; '
+            'if command -v pkill >/dev/null 2>&1; then '
+            'pkill -f "[s]shx" >/dev/null 2>&1 || true; sleep 1; fi; '
+            'rm -f /tmp/sshx.log; '
+            'cd "$HOME" 2>/dev/null || cd /; '
+            'nohup "$BIN" -q >/tmp/sshx.log 2>&1 </dev/null & '
+            'echo SSHX_STARTED'
+        )
+        return await self._docker(
+            "exec", "-d", "-u", "root", row["container"],
+            "/bin/sh", "-c", script, timeout=60)
+
     async def _read_log(self, row):
         code, out, _ = await self._docker(
             "exec", "-u", "root", row["container"],
@@ -206,15 +273,9 @@ class DockerBackend:
 
         last_error = ""
         for attempt in (1, 2):
-            code, out, err = await self._docker(
-                "exec", "-u", "root", row["container"],
-                "/bin/sh", "-c", node.sshx_start_script(), timeout=120)
-            if "SSHX_MISSING" in (out or ""):
-                raise RuntimeError(
-                    "sshx is not installed in the VPS and could not be "
-                    "downloaded. Check the internet access of the machine.")
-            if code != 0 and "SSHX_STARTED" not in (out or ""):
-                last_error = node.sshx_failure_hint(err or out)
+            code, _, err = await self._start_sshx(row)
+            if code != 0:
+                last_error = node.sshx_failure_hint(err)
             else:
                 link, log_text = await node.collect_sshx(
                     lambda: self._read_log(row))

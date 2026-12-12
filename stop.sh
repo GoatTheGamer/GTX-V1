@@ -18,3 +18,12 @@ else
   echo "The bot was not running."
 fi
 rm -f data/bot.pid
+
+# A second copy started by hand answers every command twice. Stop it too.
+for other in $(pgrep -f 'python3?.*bot\.py' 2>/dev/null || true); do
+  [ "${other}" = "$$" ] && continue
+  if [ "$(readlink -f "/proc/${other}/cwd" 2>/dev/null || true)" = "${DIR}" ]; then
+    kill "${other}" 2>/dev/null || true
+    echo "Stopped an extra bot copy (PID ${other})."
+  fi
+done
