@@ -1,5 +1,6 @@
 """VPS commands: create, list, manage, sshx, delete, renew and more."""
 import datetime
+import logging
 from typing import Optional
 
 import discord
@@ -8,6 +9,8 @@ from discord.ext import commands
 import config
 import utils
 from utils import EMOJI, fail, note, ok, warn
+
+log = logging.getLogger("goatthebot")
 
 
 def _check_range(name, value, low, high, unit):
@@ -124,8 +127,10 @@ class ManageView(discord.ui.View):
         try:
             link = await self.ctx.bot.vps.sshx(row)
         except Exception as exc:
+            log.warning("sshx failed for %s: %s", row["container"], exc)
             return await interaction.followup.send(embed=fail(str(exc)),
                                                    ephemeral=True)
+        log.info("sshx link ready for %s", row["container"])
         await interaction.followup.send(embed=utils.sshx_card(row, link),
                                         ephemeral=True)
 
@@ -231,7 +236,9 @@ class VPS(commands.Cog):
         try:
             link = await self.bot.vps.sshx(row)
         except Exception as exc:
+            log.warning("sshx failed for %s: %s", row["container"], exc)
             return await message.edit(embed=fail(str(exc)))
+        log.info("sshx link ready for %s", row["container"])
         await message.edit(embed=utils.sshx_card(row, link))
 
     # -------------------------------------------------------------- public
@@ -334,6 +341,7 @@ class VPS(commands.Cog):
                 owner_id=member.id, owner_name=member.name, label=label,
                 ram=ram, cores=cores, disk=disk)
         except Exception as exc:
+            log.warning("create failed for %s: %s", member, exc)
             return await message.edit(embed=fail(str(exc)))
 
         await message.edit(embed=ok(
