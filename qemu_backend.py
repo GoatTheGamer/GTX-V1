@@ -377,26 +377,31 @@ class QEMUBackend:
 
         await self._install_sshx(row)
 
-        code, out, err = await self._ssh(
-            row, node.sshx_start_script(), timeout=120)
-        if "SSHX_MISSING" in (out or ""):
-            raise RuntimeError(
-                "sshx is not installed in the VM and could not be "
-                "downloaded. Check the internet access of the machine.")
-        if code != 0 and "SSHX_STARTED" not in (out or ""):
-            raise RuntimeError(
-                "Could not start sshx: {0}".format(
-                    (err or out)[-300:] or "unknown error"))
-
-        link, log_text = await node.collect_sshx(lambda: self._read_log(row))
-        if not link:
-            raise RuntimeError(
-                "sshx did not send a link.\n```\n{0}\n```".format(
-                    node.sshx_failure_hint(log_text)))
-        if not await node.link_alive(link):
-            log.warning("sshx link did not answer yet: %s", link)
-        self.db.update(row["id"], sshx_url=link)
-        return link
+        last_error = ""
+        for attempt in (1, 2):
+            code, out, err = await self._ssh(
+                row, node.sshx_start_script(), timeout=120)
+            if "SSHX_MISSING" in (out or ""):
+                raise RuntimeError(
+                    "sshx is not installed in the VM and could not be "
+                    "downloaded. Check the internet access of the machine.")
+            if code != 0 and "SSHX_STARTED" not in (out or ""):
+                last_error = node.sshx_failure_hint(err or out)
+            else:
+                link, log_text = await node.collect_sshx(
+                    lambda: self._read_log(row))
+                if link:
+                    if not await node.link_alive(link):
+                        log.warning("sshx link did not answer yet: %s", link)
+                    self.db.update(row["id"], sshx_url=link)
+                    return link
+                last_error = node.sshx_failure_hint(log_text)
+            log.warning("sshx try %s for %s failed: %s", attempt,
+                        row["container"], last_error)
+            await asyncio.sleep(2)
+        raise RuntimeError(
+            "sshx did not send a link after 2 tries.\n```\n{0}\n```".format(
+                last_error or "no output from sshx"))
 
     async def info(self):
         kernel = ""

@@ -1,14 +1,17 @@
 """SQLite storage for VPS records and bot admins.
 
-The schema is built and checked before every connection is used, so the
-table `vps` always exists. A broken database file is moved aside and built
-again, instead of stopping the bot.
+The `vps` table is checked on every connection, not only at startup. If the
+file was replaced, emptied or damaged, the table is built again and the
+query is retried once. So `no such table: vps` cannot stop a command.
 """
+import logging
 import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+log = logging.getLogger("goatthebot")
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vps (
@@ -60,6 +63,8 @@ MIGRATIONS = {
 # Columns used by every INSERT. If one is missing, the table is rebuilt.
 REQUIRED = COLUMNS
 
+TABLES = ("vps", "admins", "meta")
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -81,28 +86,17 @@ class Database:
     def __init__(self, path):
         self.path = str(path)
         self._lock = threading.Lock()
-        self._init_lock = threading.Lock()
+        self._init_lock = threading.RLock()
         self._ready = False
+        self.last_error = ""
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        # Build the schema now. If the file cannot be used, keep a copy and
-        # start with a clean database.
-        try:
-            self._build()
-        except sqlite3.DatabaseError as exc:
-            backup = "{0}.broken-{1}".format(
-                self.path, utcnow().strftime("%Y%m%d-%H%M%S"))
-            try:
-                shutil.move(self.path, backup)
-            except Exception:
-                pass
-            self._build()
-            self.last_error = "Recovered from a broken database ({0}). " \
-                              "Old file: {1}".format(exc, backup)
-        self.verify()
+        # Build the schema now, so a bad file is handled at startup.
+        self._repair("startup")
 
     # -------------------------------------------------------------- schema
     def _build(self):
         """Create the tables, add old columns, and check the result."""
+        self._ready = False
         conn = sqlite3.connect(self.path, timeout=30)
         cur = conn.cursor()
         try:
@@ -134,12 +128,61 @@ class Database:
             conn.close()
         self._ready = True
 
+    def _repair(self, reason=""):
+        """Build the schema again. Keep a copy of a file that cannot be used."""
+        with self._init_lock:
+            self._ready = False
+            try:
+                self._build()
+            except sqlite3.DatabaseError as exc:
+                backup = "{0}.broken-{1}".format(
+                    self.path, utcnow().strftime("%Y%m%d-%H%M%S"))
+                try:
+                    shutil.move(self.path, backup)
+                except Exception:
+                    try:
+                        Path(self.path).unlink()
+                    except Exception:
+                        pass
+                self._build()
+                self.last_error = (
+                    "Recovered from a broken database ({0}). "
+                    "Old file: {1}".format(exc, backup))
+                log.warning("Database %s was broken: %s. Old file: %s",
+                            self.path, exc, backup)
+            else:
+                if reason and reason != "startup":
+                    self.last_error = "Database rebuilt ({0}).".format(reason)
+                    log.warning("Database %s rebuilt (%s). "
+                                "Existing VPS rows were recreated if the file "
+                                "was gone.", self.path, reason)
+
+    @staticmethod
+    def _tables_ok(conn):
+        try:
+            rows = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+                " AND name IN ('vps','admins','meta')").fetchall()
+        except sqlite3.Error:
+            return False
+        return len(rows) == len(TABLES)
+
+    def _connect(self):
+        self._ensure()
+        conn = sqlite3.connect(self.path, timeout=30)
+        conn.row_factory = sqlite3.Row
+        return conn
+
     def _ensure(self):
         if self._ready:
             return
         with self._init_lock:
             if not self._ready:
                 self._build()
+
+    def recover(self, reason=""):
+        """Public repair hook, used when a query reports a missing table."""
+        self._repair(reason or "a table was missing")
 
     def verify(self):
         """Raise a clear error when the vps table still does not work."""
@@ -156,10 +199,18 @@ class Database:
 
     # ------------------------------------------------------------ plumbing
     def _cursor(self):
-        self._ensure()
-        conn = sqlite3.connect(self.path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        return _Cursor(conn)
+        conn = self._connect()
+        if self._tables_ok(conn):
+            return _Cursor(self, conn)
+        conn.close()
+        self.recover("the vps table was missing")
+        conn = self._connect()
+        if not self._tables_ok(conn):
+            conn.close()
+            raise RuntimeError(
+                "The database `{0}` could not be repaired. Check that the "
+                "folder is writable.".format(self.path))
+        return _Cursor(self, conn)
 
     # ------------------------------------------------------------------ vps
     def create_vps(self, owner_id, owner_name, label, container, password,
@@ -295,14 +346,39 @@ class Database:
 
 
 class _Cursor:
-    """Small context manager that commits and always closes the connection."""
+    """Small context manager that commits and always closes the connection.
 
-    def __init__(self, conn):
+    When SQLite reports a missing table or column, the database is rebuilt and
+    the same statement runs once more.
+    """
+
+    def __init__(self, db, conn):
+        self.db = db
         self.conn = conn
         self.cur = conn.cursor()
 
-    def execute(self, *args):
-        return self.cur.execute(*args)
+    def _retry(self, sql, params, exc):
+        text = str(exc).lower()
+        if "no such table" not in text and "no such column" not in text:
+            raise exc
+        try:
+            self.conn.rollback()
+        except sqlite3.Error:
+            pass
+        try:
+            self.conn.close()
+        except sqlite3.Error:
+            pass
+        self.db.recover(str(exc))
+        self.conn = self.db._connect()
+        self.cur = self.conn.cursor()
+        return self.cur.execute(sql, params)
+
+    def execute(self, sql, params=()):
+        try:
+            return self.cur.execute(sql, params)
+        except sqlite3.OperationalError as exc:
+            return self._retry(sql, params, exc)
 
     def executescript(self, script):
         return self.cur.executescript(script)
@@ -325,10 +401,15 @@ class _Cursor:
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None:
-            self.conn.commit()
-        else:
-            self.conn.rollback()
-        self.cur.close()
-        self.conn.close()
+        try:
+            if exc_type is None:
+                self.conn.commit()
+            else:
+                self.conn.rollback()
+        finally:
+            try:
+                self.cur.close()
+            except sqlite3.Error:
+                pass
+            self.conn.close()
         return False

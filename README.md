@@ -211,10 +211,15 @@ docker-compose.yml Docker deploy
 
 ## Troubleshooting
 
-**`no such table: vps`.** Not possible in v1: the bot builds and checks the
-table before every use. If the database file is broken, it is copied aside
-as `goatthebot.db.broken-<time>` and built again. The database path is
-printed at startup.
+**`no such table: vps`.** Not possible in v1: the `vps` table is checked on
+every command, not only at startup. If the file was deleted, emptied or
+damaged, the table is built again and the same command is retried once. A
+file that cannot be used is copied aside as `goatthebot.db.broken-<time>`.
+The database path is printed at startup.
+
+If `bot.log` still shows this error, look at these lines: they show the
+exact path the bot uses. Start the bot from its own folder with
+`bash stop.sh && bash start.sh`, so only one copy uses one database.
 
 **`<create` says the backend is not ready.** The host has no `/dev/kvm`.
 Set `VPS_BACKEND=docker` in `.env` and restart the bot, or choose a host

@@ -255,6 +255,26 @@ check("missing vps table is built", empty_db.verify())
 check("missing vps table accepts rows",
       empty_db.create_vps(**row_values(2)) is not None)
 
+# The bot may run while the database file is deleted or replaced. Every
+# command must rebuild the table itself instead of failing.
+gone = WORK / "gone.db"
+gone_db = make_db(gone)
+gone_row = gone_db.create_vps(**row_values(3))
+Path(gone).unlink()
+check("deleted database file is rebuilt on the next call",
+      gone_db.counts()["total"] == 0)
+check("rebuilt database accepts new rows",
+      gone_db.create_vps(**row_values(4)) is not None)
+check("the old file is not reported as a table error", gone_row is not None)
+
+emptied = WORK / "emptied.db"
+emptied_db = make_db(emptied)
+emptied_db.create_vps(**row_values(5))
+Path(emptied).write_bytes(b"")
+check("emptied database file is rebuilt", emptied_db.verify())
+check("emptied database accepts rows",
+      emptied_db.create_vps(**row_values(6)) is not None)
+
 # --------------------------------------------------------------- IPv4
 section("IPv4 pool")
 fresh = make_db(WORK / "ips.db")

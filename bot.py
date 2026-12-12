@@ -62,6 +62,8 @@ class GoatTheBot(commands.Bot):
         counts = self.db.counts()
         log.info("Database: %s (%s VPS, %s admins)",
                  config.DB_PATH, counts["total"], counts["admins"])
+        if self.db.last_error:
+            log.warning("Database note: %s", self.db.last_error)
 
         asyncio.create_task(self.vps.warmup())
         asyncio.create_task(self.expiry_watcher())
