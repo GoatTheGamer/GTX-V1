@@ -56,14 +56,22 @@ class GoatTheBot(commands.Bot):
             await self.load_extension(extension)
             log.info("Loaded extension %s", extension)
 
+        # Read the database once here: a broken file is reported at start,
+        # not in the middle of <create.
+        self.db.verify()
+        counts = self.db.counts()
+        log.info("Database: %s (%s VPS, %s admins)",
+                 config.DB_PATH, counts["total"], counts["admins"])
+
         asyncio.create_task(self.vps.warmup())
         asyncio.create_task(self.expiry_watcher())
         asyncio.create_task(self.presence_watcher())
 
     async def on_ready(self):
         log.info("Logged in as %s (ID %s)", self.user, self.user.id)
-        log.info("Bot name: %s | Prefix: %s | Owner ID: %s",
-                 config.BOT_NAME, config.PREFIX, config.OWNER_ID or "not set")
+        log.info("Bot name: %s v%s | Prefix: %s | Owner ID: %s",
+                 config.BOT_NAME, config.VERSION, config.PREFIX,
+                 config.OWNER_ID or "not set")
         log.info("Servers: %s", len(self.guilds))
         backend = await self.vps.node_summary()
         if backend["ready"]:
@@ -82,8 +90,8 @@ class GoatTheBot(commands.Bot):
         choices = [
             ("watching", "{0} online | {1} stopped".format(
                 counts["online"], counts["offline"])),
-            ("playing", "{0} | {1} VPS".format(
-                config.BOT_NAME, counts["total"])),
+            ("playing", "{0} v{1} | {2} VPS".format(
+                config.BOT_NAME, config.VERSION, counts["total"])),
             ("watching", "{0}help | {1} running".format(
                 config.PREFIX, counts["online"])),
             ("listening", "Premium VPS | {0} owners".format(

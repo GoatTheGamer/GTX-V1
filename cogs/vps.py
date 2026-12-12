@@ -326,9 +326,8 @@ class VPS(commands.Cog):
             "".join(c for c in member.name.lower() if c.isalnum())[:12] or "vps",
             ctx.message.id % 10000)
         message = await ctx.send(embed=note(
-            "{0} Building a VPS for {1}...\nA KVM machine boots in about a "
-            "minute on the first run.".format(EMOJI["rocket"],
-                                              member.mention)))
+            "{0} Building a VPS for {1}...\nThis takes about a minute on "
+            "the first run.".format(EMOJI["rocket"], member.mention)))
 
         try:
             row = await self.bot.vps.create(

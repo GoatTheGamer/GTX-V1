@@ -1,6 +1,23 @@
-"""Docker backend: one container per VPS, with its own IPv4 address."""
+"""Docker backend: one container per VPS, with its own IPv4 address.
+
+The container runs a small Debian system. Users reach it only through
+sshx, so no SSH server is needed inside the container.
+"""
+import asyncio
+import logging
+
 import config
 import node
+
+log = logging.getLogger("goatthebot")
+
+# Install curl, so the sshx installer can run.
+TOOL_SCRIPT = (
+    'cd /; if ! command -v curl >/dev/null 2>&1; then '
+    '(apt-get update -y -qq && DEBIAN_FRONTEND=noninteractive '
+    'apt-get install -y -qq curl ca-certificates) >/dev/null 2>&1 || true; '
+    'fi; ' + node.sshx_install_script()
+)
 
 
 class DockerBackend:
@@ -37,15 +54,27 @@ class DockerBackend:
             "network", "inspect", config.DOCKER_NETWORK, timeout=20)
         if code == 0:
             return
-        await self._docker(
+        code, out, err = await self._docker(
             "network", "create",
             "--driver", "bridge",
             "--subnet", str(config.NETWORK),
             "--gateway", config.NET_GATEWAY,
             config.DOCKER_NETWORK, timeout=60)
+        if code != 0:
+            raise RuntimeError(
+                "Docker could not create the network `{0}` for {1}: {2}.\n"
+                "Change NET_SUBNET in .env (for example 78.23.0.0/24) and "
+                "delete the old network with `docker network rm {0}`.".format(
+                    config.DOCKER_NETWORK, config.NETWORK,
+                    (err or out)[-200:] or "unknown error"))
+
+    async def _running(self, row):
+        code, out, _ = await self._docker(
+            "inspect", "-f", "{{.State.Running}}", row["container"], timeout=25)
+        return code == 0 and out.strip().lower() == "true"
 
     # ----------------------------------------------------------- lifecycle
-    async def _run_args(self, row, a_ram, a_cores, a_disk, a_password):
+    def _run_args(self, row, a_ram, a_cores, a_disk):
         args = [
             "run", "-d",
             "--name", row["container"],
@@ -58,38 +87,51 @@ class DockerBackend:
             "--memory-swap", "{0}m".format(a_ram),
             "--network", config.DOCKER_NETWORK,
             "--ip", row["ip"],
-            "-p", "{0}:{1}".format(row["port"], config.SSH_CONTAINER_PORT),
-            "-e", "PUID=1000",
-            "-e", "PGID=1000",
-            "-e", "TZ=Etc/UTC",
-            "-e", "USER_NAME={0}".format(config.DEFAULT_USER),
-            "-e", "USER_PASSWORD={0}".format(a_password),
-            "-e", "PASSWORD_ACCESS=true",
-            "-e", "SUDO_ACCESS=true",
         ]
         if a_disk:
             args += ["--storage-opt", "size={0}G".format(a_disk)]
-        args.append(config.DOCKER_IMAGE)
+        args += [config.DOCKER_IMAGE, "sleep", "infinity"]
         return args
 
-    async def _start_container(self, row, a_ram, a_cores, a_disk, a_password):
-        args = await self._run_args(row, a_ram, a_cores, a_disk, a_password)
+    async def _start_container(self, row, a_ram, a_cores, a_disk):
+        args = self._run_args(row, a_ram, a_cores, a_disk)
         code, _, err = await self._docker(*args)
         if code != 0 and a_disk:
+            # Some storage drivers do not support a disk quota.
             await self._docker("rm", "-f", row["container"], timeout=90)
-            args = await self._run_args(row, a_ram, a_cores, 0, a_password)
+            args = self._run_args(row, a_ram, a_cores, 0)
             code, _, err = await self._docker(*args)
         return code, err
 
     async def provision(self, row):
         await self.ensure_network()
         code, err = await self._start_container(
-            row, row["ram"], row["cores"], row["disk"], row["password"])
+            row, row["ram"], row["cores"], row["disk"])
         if code != 0:
             raise RuntimeError(
                 "Docker could not start the VPS: {0}".format(
                     err[-400:] or "unknown error"))
+        # Install sshx in the background: creation does not wait for it.
+        asyncio.create_task(self._warm_sshx(row))
         return row
+
+    async def _warm_sshx(self, row):
+        try:
+            await self._install_sshx(row)
+            log.info("sshx is installed in %s", row["container"])
+        except Exception as exc:
+            log.warning("sshx install skipped for %s: %s",
+                        row["container"], exc)
+
+    async def _install_sshx(self, row):
+        code, out, err = await self._docker(
+            "exec", "-u", "root", row["container"],
+            "/bin/sh", "-c", TOOL_SCRIPT, timeout=420)
+        if "SSHX_MISSING" in (out or "") or code != 0:
+            raise RuntimeError(
+                "Could not install sshx in the VPS: {0}".format(
+                    (err or out)[-300:] or "no internet access"))
+        return out
 
     async def start(self, row):
         code, _, err = await self._docker("start", row["container"], timeout=90)
@@ -101,14 +143,14 @@ class DockerBackend:
         code, _, err = await self._docker("stop", row["container"], timeout=90)
         if code != 0:
             raise RuntimeError(err[-300:] or "Stop failed.")
-        return self.db.update(row["id"], status="stopped")
+        return self.db.update(row["id"], status="stopped", sshx_url="")
 
     async def restart(self, row):
         code, _, err = await self._docker("restart", row["container"],
                                          timeout=120)
         if code != 0:
             raise RuntimeError(err[-300:] or "Restart failed.")
-        return self.db.update(row["id"], status="running")
+        return self.db.update(row["id"], status="running", sshx_url="")
 
     async def destroy(self, row):
         await self._docker("rm", "-f", row["container"], timeout=120)
@@ -118,9 +160,10 @@ class DockerBackend:
         await self._docker("rm", "-f", row["container"], timeout=120)
         password = node.pick(16)
         code, err = await self._start_container(
-            row, row["ram"], row["cores"], row["disk"], password)
+            row, row["ram"], row["cores"], row["disk"])
         if code != 0:
             raise RuntimeError(err[-300:] or "Reinstall failed.")
+        asyncio.create_task(self._warm_sshx(row))
         return self.db.update(row["id"], password=password, sshx_url="",
                               status="running")
 
@@ -143,25 +186,44 @@ class DockerBackend:
         running, _, _state = out.partition("|")
         if row["status"] in ("suspended", "expired"):
             return self.db.update(row["id"], status=row["status"])
-        status = "running" if running.strip() == "true" else "stopped"
+        status = "running" if running.strip().lower() == "true" else "stopped"
         return self.db.update(row["id"], status=status)
 
     # ---------------------------------------------------------------- sshx
+    async def _read_log(self, row):
+        code, out, _ = await self._docker(
+            "exec", "-u", "root", row["container"],
+            "/bin/sh", "-c", node.sshx_log_script(), timeout=30)
+        return out if code == 0 else ""
+
     async def sshx(self, row):
-        """Start an sshx session in the container and return its link."""
+        """Install sshx when needed, start it, and return the sshx.io link."""
+        if not await self._running(row):
+            raise RuntimeError(
+                "The VPS is not running. Start it with `<start` first.")
+
+        await self._install_sshx(row)
+
         code, out, err = await self._docker(
             "exec", "-u", "root", row["container"],
-            "/bin/sh", "-lc", node.sshx_script(),
-            timeout=max(60, config.SSHX_WAIT_SECONDS + 60))
-        if code != 0:
+            "/bin/sh", "-c", node.sshx_start_script(), timeout=120)
+        if "SSHX_MISSING" in (out or ""):
             raise RuntimeError(
-                "Could not open the sshx session: {0}".format(
-                    (err or out)[-300:] or "container is not running"))
-        link = node.parse_sshx(out)
+                "sshx is not installed in the VPS and could not be "
+                "downloaded. Check the internet access of the machine.")
+        if code != 0 and "SSHX_STARTED" not in (out or ""):
+            raise RuntimeError(
+                "Could not start sshx: {0}".format(
+                    (err or out)[-300:] or "unknown error"))
+
+        link, log_text = await node.collect_sshx(
+            lambda: self._read_log(row))
         if not link:
             raise RuntimeError(
-                "sshx did not send a link. Output: {0}".format(
-                    (out or err)[-300:] or "empty"))
+                "sshx did not send a link.\n```\n{0}\n```".format(
+                    node.sshx_failure_hint(log_text)))
+        if not await node.link_alive(link):
+            log.warning("sshx link did not answer yet: %s", link)
         self.db.update(row["id"], sshx_url=link)
         return link
 

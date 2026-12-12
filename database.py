@@ -1,7 +1,14 @@
-"""SQLite storage for VPS records and bot admins."""
+"""SQLite storage for VPS records and bot admins.
+
+The schema is built and checked before every connection is used, so the
+table `vps` always exists. A broken database file is moved aside and built
+again, instead of stopping the bot.
+"""
+import shutil
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS vps (
@@ -50,6 +57,9 @@ MIGRATIONS = {
     "sshx_url": "TEXT NOT NULL DEFAULT ''",
 }
 
+# Columns used by every INSERT. If one is missing, the table is rebuilt.
+REQUIRED = COLUMNS
+
 
 def utcnow():
     return datetime.now(timezone.utc)
@@ -70,11 +80,32 @@ def in_days(days):
 class Database:
     def __init__(self, path):
         self.path = str(path)
-        from pathlib import Path
-
-        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        with self._cursor() as cur:
+        self._init_lock = threading.Lock()
+        self._ready = False
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        # Build the schema now. If the file cannot be used, keep a copy and
+        # start with a clean database.
+        try:
+            self._build()
+        except sqlite3.DatabaseError as exc:
+            backup = "{0}.broken-{1}".format(
+                self.path, utcnow().strftime("%Y%m%d-%H%M%S"))
+            try:
+                shutil.move(self.path, backup)
+            except Exception:
+                pass
+            self._build()
+            self.last_error = "Recovered from a broken database ({0}). " \
+                              "Old file: {1}".format(exc, backup)
+        self.verify()
+
+    # -------------------------------------------------------------- schema
+    def _build(self):
+        """Create the tables, add old columns, and check the result."""
+        conn = sqlite3.connect(self.path, timeout=30)
+        cur = conn.cursor()
+        try:
             cur.executescript(SCHEMA)
             cur.execute("PRAGMA table_info(vps)")
             have = {row[1] for row in cur.fetchall()}
@@ -82,8 +113,50 @@ class Database:
                 if name not in have:
                     cur.execute("ALTER TABLE vps ADD COLUMN {0} {1}".format(
                         name, spec))
+                    have.add(name)
+            missing = REQUIRED - have
+            if missing:
+                # Very old table with a different shape: rebuild it.
+                cur.execute("ALTER TABLE vps RENAME TO vps_old")
+                conn.commit()
+                cur.executescript(SCHEMA)
+                for name, spec in MIGRATIONS.items():
+                    cur.execute(
+                        "ALTER TABLE vps ADD COLUMN {0} {1}".format(name, spec))
+                cur.execute("DROP TABLE vps_old")
+            conn.commit()
+            cur.execute("SELECT COUNT(*) FROM vps")
+            cur.fetchone()
+            cur.execute("SELECT COUNT(*) FROM admins")
+            cur.fetchone()
+        finally:
+            cur.close()
+            conn.close()
+        self._ready = True
 
+    def _ensure(self):
+        if self._ready:
+            return
+        with self._init_lock:
+            if not self._ready:
+                self._build()
+
+    def verify(self):
+        """Raise a clear error when the vps table still does not work."""
+        self._ensure()
+        try:
+            with self._cursor() as cur:
+                cur.execute("SELECT COUNT(*) FROM vps")
+                cur.fetchone()
+        except sqlite3.Error as exc:
+            raise RuntimeError(
+                "The database `{0}` has no usable `vps` table: {1}".format(
+                    self.path, exc))
+        return True
+
+    # ------------------------------------------------------------ plumbing
     def _cursor(self):
+        self._ensure()
         conn = sqlite3.connect(self.path, timeout=30)
         conn.row_factory = sqlite3.Row
         return _Cursor(conn)

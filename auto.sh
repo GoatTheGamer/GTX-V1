@@ -92,9 +92,28 @@ if ! python3 -c 'import venv' >/dev/null 2>&1; then
   install_pkgs python3-venv || true
 fi
 if ! command -v curl >/dev/null 2>&1; then
-  install_pkgs curl || true
+  install_pkgs curl ca-certificates || true
 fi
 say "Python: $(python3 --version 2>&1)"
+
+# ------------------------------------------------------------------ sshx
+# sshx is installed here AND inside every VPS. The bot installs it again
+# inside a VPS when it is missing, but a local copy makes that faster.
+step "sshx (the only way into a VPS)"
+if command -v sshx >/dev/null 2>&1; then
+  say "sshx is already installed: $(command -v sshx)"
+else
+  info "Downloading sshx from https://sshx.io/get ..."
+  if (curl -fsSL https://sshx.io/get || wget -qO- https://sshx.io/get) | sh >/dev/null 2>&1; then
+    if command -v sshx >/dev/null 2>&1; then
+      say "sshx installed: $(command -v sshx)"
+    else
+      warn "sshx did not land in PATH. The bot still installs it inside each VPS."
+    fi
+  else
+    warn "Could not install sshx now. The bot retries inside each VPS."
+  fi
+fi
 
 # ------------------------------------------------------------ KVM / QEMU
 step "KVM and QEMU"
@@ -164,6 +183,15 @@ fi
 say "Installed: $(.venv/bin/pip list 2>/dev/null | grep -Ei 'discord|psutil|dotenv' | tr '\n' ' ')"
 mkdir -p data data/keys data/qemu logs
 
+# ---------------------------------------------------------------- check
+step "Self test (offline)"
+if .venv/bin/python selftest.py >/tmp/goatthebot-selftest.log 2>&1; then
+  say "Self test passed: database, random IPv4, create, sshx, control."
+else
+  warn "Self test found a problem. Output:"
+  tail -n 30 /tmp/goatthebot-selftest.log || true
+fi
+
 # ---------------------------------------------------------------- .env
 step "Bot settings"
 write_env=1
@@ -190,7 +218,7 @@ if [ "$write_env" -eq 1 ]; then
   BOT_NAME="$(ask 'Bot name' 'GoatTheBot')"
   PREFIX="$(ask 'Command prefix' '<')"
   VPS_BACKEND="$(ask 'VPS backend: auto, qemu or docker' 'auto')"
-  NET_SUBNET="$(ask 'IPv4 network for the VPS (random address inside)' '10.66.0.0/24')"
+  NET_SUBNET="$(ask 'IPv4 network for the VPS (random last part)' '78.23.0.0/24')"
   PUBLIC_IP="$(ask 'Public IP of this node (empty = auto detect)' '')"
   LOG_CHANNEL_ID="$(ask 'Log channel ID (0 = off)' '0')"
   SUPPORT_URL="$(ask 'Support server invite (empty = none)' '')"
@@ -214,10 +242,10 @@ SUPPORT_URL=${SUPPORT_URL}
 # auto, qemu or docker
 VPS_BACKEND=${VPS_BACKEND}
 
-# every VPS gets one random IPv4 inside this network
+# every VPS gets one random IPv4 inside this network: 78.23.0.<random>
 NET_SUBNET=${NET_SUBNET}
-IP_RANGE_LOW=20
-IP_RANGE_HIGH=250
+IP_RANGE_LOW=4
+IP_RANGE_HIGH=239
 DOCKER_NETWORK=goatthebot-net
 
 # KVM / QEMU
@@ -228,7 +256,8 @@ QEMU_BOOT_TIMEOUT=120
 QEMU_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
 
 # sshx.io is the only way in
-SSHX_WAIT_SECONDS=25
+SSHX_WAIT_SECONDS=40
+SSHX_VERIFY_LINK=1
 
 DEFAULT_RAM=${DEFAULT_RAM}
 DEFAULT_CORES=${DEFAULT_CORES}
@@ -248,7 +277,7 @@ SSH_CONTAINER_PORT=2222
 
 VPS_TTL_DAYS=30
 RENEW_DAYS=30
-DOCKER_IMAGE=lscr.io/linuxserver/openssh-server:latest
+DOCKER_IMAGE=debian:12-slim
 EOF
   chmod 600 .env
   say ".env written."
@@ -288,7 +317,7 @@ fi
 step "Done"
 cat <<EOF
 
-  ${BOLD}GoatTheBot is installed in:${NC} ${DIR}
+  ${BOLD}GoatTheBot v1 is installed in:${NC} ${DIR}
   ${BOLD}Prefix:${NC} ${PREFIX}
   ${BOLD}Database:${NC} ${DIR}/data/goatthebot.db
   ${BOLD}Run command:${NC} ${DIR}/.venv/bin/python bot.py

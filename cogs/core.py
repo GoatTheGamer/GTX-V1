@@ -19,7 +19,7 @@ def help_pages(is_admin):
         "overview": (
             EMOJI["star"], "Overview",
             (
-                "**{b}** is a premium VPS manager.\n"
+                "**{b} v{v}** is a premium VPS manager.\n"
                 "Prefix: `{p}`\n\n"
                 "{s} KVM virtual machines with real IPv4 addresses\n"
                 "{s} Build a VPS in about a minute\n"
@@ -27,7 +27,8 @@ def help_pages(is_admin):
                 "{s} One click terminal through sshx.io\n"
                 "{s} Renewal and expiry control\n\n"
                 "Use the menu below to browse commands."
-            ).format(b=config.BOT_NAME, p=config.PREFIX, s=EMOJI["sparkle"]),
+            ).format(b=config.BOT_NAME, v=config.VERSION, p=config.PREFIX,
+                     s=EMOJI["sparkle"]),
         ),
         "vps": (
             EMOJI["vps"], "VPS",
@@ -229,6 +230,8 @@ class Core(commands.Cog):
                         inline=True)
         embed.add_field(name="{0} Prefix".format(EMOJI["terminal"]),
                         value="`{0}`".format(config.PREFIX), inline=True)
+        embed.add_field(name="{0} Version".format(EMOJI["star"]),
+                        value="`v{0}`".format(config.VERSION), inline=True)
         embed.add_field(name="{0} Commands".format(EMOJI["list"]),
                         value="`{0}`".format(len(set(
                             self.bot.walk_commands()))), inline=True)

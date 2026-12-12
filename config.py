@@ -1,4 +1,4 @@
-"""GoatTheBot configuration.
+"""GoatTheBot v1 configuration.
 
 Values come from the environment, or from the .env file next to this file.
 auto.sh writes the .env file for you.
@@ -35,6 +35,13 @@ def _int(name, default):
         return default
 
 
+def _bool(name, default=True):
+    raw = _str(name).lower()
+    if not raw:
+        return default
+    return raw in ("1", "true", "yes", "on")
+
+
 def _color(name, default="0x5865F2"):
     raw = _str(name, default)
     try:
@@ -43,13 +50,17 @@ def _color(name, default="0x5865F2"):
         return int(default, 16)
 
 
+VERSION = "1"
+BOT_NAME = _str("BOT_NAME", "GoatTheBot")
 TOKEN = _str("TOKEN") or _str("DISCORD_TOKEN")
 OWNER_ID = _int("OWNER_ID", 0)
 
-BOT_NAME = _str("BOT_NAME", "GoatTheBot")
 PREFIX = _str("PREFIX", "<") or "<"
 EMBED_COLOR = _color("EMBED_COLOR", "0x5865F2")
-FOOTER_TEXT = _str("FOOTER_TEXT", "GoatTheBot | Premium VPS Hosting")
+FOOTER_TEXT = _str(
+    "FOOTER_TEXT",
+    "{0} v{1} | Premium VPS Hosting".format(BOT_NAME, VERSION),
+)
 SUPPORT_URL = _str("SUPPORT_URL", "")
 LOG_CHANNEL_ID = _int("LOG_CHANNEL_ID", 0)
 INVITE_PERMISSIONS = _int("INVITE_PERMISSIONS", 8)
@@ -64,10 +75,13 @@ DB_PATH = Path(_str("DB_PATH", str(BASE_DIR / "data" / "goatthebot.db")))
 VPS_BACKEND = (_str("VPS_BACKEND", "auto") or "auto").lower()
 
 # ------------------------------------------------------------- networking
-# Every VPS gets one random IPv4 address from this private network.
-NET_SUBNET = _str("NET_SUBNET", "10.66.0.0/24")
-IP_RANGE_LOW = _int("IP_RANGE_LOW", 20)
-IP_RANGE_HIGH = _int("IP_RANGE_HIGH", 250)
+# Every VPS gets one random IPv4 address from this network.
+# Default: 78.23.0.0/24, so the address looks like 78.23.0.<random>.
+NET_SUBNET = _str("NET_SUBNET", "78.23.0.0/24")
+# QEMU user networking hands out a block of 16 addresses from the first
+# one, so keep the random host part at 239 or lower.
+IP_RANGE_LOW = _int("IP_RANGE_LOW", 4)
+IP_RANGE_HIGH = _int("IP_RANGE_HIGH", 239)
 
 PUBLIC_IP = _str("PUBLIC_IP", "")
 SSH_CONTAINER_PORT = _int("SSH_CONTAINER_PORT", 2222)
@@ -78,10 +92,11 @@ PORT_RANGE_HIGH = _int("PORT_RANGE_HIGH", 29999)
 DOCKER_NETWORK = _str("DOCKER_NETWORK", "goatthebot-net")
 
 # ---------------------------------------------------------------- sshx.io
-# Access is only through sshx. The bot starts an sshx session inside the
+# Access is only through sshx. The bot installs and starts sshx inside the
 # VPS and gives the user the https://sshx.io/s/... link.
 SSHX_INSTALL_URL = _str("SSHX_INSTALL_URL", "https://sshx.io/get")
-SSHX_WAIT_SECONDS = _int("SSHX_WAIT_SECONDS", 25)
+SSHX_WAIT_SECONDS = _int("SSHX_WAIT_SECONDS", 40)
+SSHX_VERIFY_LINK = _bool("SSHX_VERIFY_LINK", True)
 
 # ------------------------------------------------------------- QEMU / KVM
 QEMU_BINARY = _str("QEMU_BINARY", "qemu-system-x86_64")
@@ -95,14 +110,14 @@ QEMU_IMAGE_URL = _str(
 )
 QEMU_KEY = Path(_str("QEMU_KEY", str(BASE_DIR / "data" / "keys" / "vm_ed25519")))
 QEMU_CPU_MODE = _str("QEMU_CPU_MODE", "host")
-QEMU_BOOT_TIMEOUT = _int("QEMU_BOOT_TIMEOUT", 120)
+QEMU_BOOT_TIMEOUT = _int("QEMU_BOOT_TIMEOUT", 180)
 
 # Default plan
 DEFAULT_RAM = _int("DEFAULT_RAM", 1024)          # megabytes
 DEFAULT_CORES = _int("DEFAULT_CORES", 1)         # cpus
 DEFAULT_DISK = _int("DEFAULT_DISK", 10)          # gigabytes
 DEFAULT_USER = _str("DEFAULT_USER", "root")
-DOCKER_IMAGE = _str("DOCKER_IMAGE", "lscr.io/linuxserver/openssh-server:latest")
+DOCKER_IMAGE = _str("DOCKER_IMAGE", "debian:12-slim")
 
 # Limits
 MAX_VPS_PER_USER = _int("MAX_VPS_PER_USER", 1)
@@ -122,7 +137,7 @@ def _network():
     try:
         return ipaddress.ip_network(NET_SUBNET, strict=False)
     except ValueError:
-        return ipaddress.ip_network("10.66.0.0/24")
+        return ipaddress.ip_network("78.23.0.0/24")
 
 
 NETWORK = _network()

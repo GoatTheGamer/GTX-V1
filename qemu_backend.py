@@ -6,6 +6,7 @@ only the bot uses, to start the sshx session. Users get the sshx.io link and
 never an SSH command.
 """
 import asyncio
+import logging
 import os
 import shutil
 from pathlib import Path
@@ -14,6 +15,8 @@ import aiohttp
 
 import config
 import node
+
+log = logging.getLogger("goatthebot")
 
 
 class QEMUBackend:
@@ -266,7 +269,34 @@ class QEMUBackend:
             raise RuntimeError(
                 "The VM did not answer in {0}s. Check the KVM support on "
                 "this host.".format(config.QEMU_BOOT_TIMEOUT))
+        # Install sshx now, so the first <sshx is fast.
+        asyncio.create_task(self._warm_sshx(row))
         return row
+
+    async def _warm_sshx(self, row):
+        try:
+            await self._install_sshx(row)
+            log.info("sshx is installed in %s", row["container"])
+        except Exception as exc:
+            log.warning("sshx install skipped for %s: %s",
+                        row["container"], exc)
+
+    async def _install_sshx(self, row):
+        """Install curl and sshx inside the VM."""
+        script = (
+            "cd /; if ! command -v sshx >/dev/null 2>&1; then "
+            "(command -v curl >/dev/null 2>&1 || "
+            "DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null "
+            "2>&1 && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "
+            "curl ca-certificates >/dev/null 2>&1) || true; fi; "
+            + node.sshx_install_script()
+        )
+        code, out, err = await self._ssh(row, script, timeout=420)
+        if "SSHX_MISSING" in (out or "") or code != 0:
+            raise RuntimeError(
+                "Could not install sshx in the VM: {0}".format(
+                    (err or out)[-300:] or "no internet access"))
+        return out
 
     async def start(self, row):
         await self._boot(row)
@@ -335,27 +365,36 @@ class QEMUBackend:
         return self.db.update(row["id"], status="stopped")
 
     # ---------------------------------------------------------------- sshx
+    async def _read_log(self, row):
+        code, out, _ = await self._ssh(row, node.sshx_log_script(), timeout=30)
+        return out if code == 0 else ""
+
     async def sshx(self, row):
-        script = (
-            "export PATH=\"$PATH:/usr/local/sbin:/usr/local/bin:/usr/sbin:"
-            "/usr/bin:/sbin:/bin\"; "
-            "command -v curl >/dev/null 2>&1 || command -v wget >/dev/null "
-            "2>&1 || (DEBIAN_FRONTEND=noninteractive apt-get update -y && "
-            "DEBIAN_FRONTEND=noninteractive apt-get install -y curl "
-            "ca-certificates) >/dev/null 2>&1 || true; "
-            + node.sshx_script()
-        )
-        code, out, err = await self._ssh(
-            row, script, timeout=max(90, config.SSHX_WAIT_SECONDS + 90))
-        if code != 0:
+        """Install sshx when needed, start it, and return the sshx.io link."""
+        if not self.pid_alive(row):
             raise RuntimeError(
-                "Could not open the sshx session: {0}".format(
-                    (err or out)[-300:] or "the VM is not running"))
-        link = node.parse_sshx(out)
+                "The VM is not running. Start it with `<start` first.")
+
+        await self._install_sshx(row)
+
+        code, out, err = await self._ssh(
+            row, node.sshx_start_script(), timeout=120)
+        if "SSHX_MISSING" in (out or ""):
+            raise RuntimeError(
+                "sshx is not installed in the VM and could not be "
+                "downloaded. Check the internet access of the machine.")
+        if code != 0 and "SSHX_STARTED" not in (out or ""):
+            raise RuntimeError(
+                "Could not start sshx: {0}".format(
+                    (err or out)[-300:] or "unknown error"))
+
+        link, log_text = await node.collect_sshx(lambda: self._read_log(row))
         if not link:
             raise RuntimeError(
-                "sshx did not send a link. Output: {0}".format(
-                    (out or err)[-300:] or "empty"))
+                "sshx did not send a link.\n```\n{0}\n```".format(
+                    node.sshx_failure_hint(log_text)))
+        if not await node.link_alive(link):
+            log.warning("sshx link did not answer yet: %s", link)
         self.db.update(row["id"], sshx_url=link)
         return link
 
