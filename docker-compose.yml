@@ -1,0 +1,17 @@
+services:
+  novavps:
+    build: .
+    image: novavps:latest
+    container_name: novavps-bot
+    restart: unless-stopped
+    env_file:
+      - .env
+    volumes:
+      # The bot must control the host Docker engine
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

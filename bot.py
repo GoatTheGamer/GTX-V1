@@ -1,13 +1,9 @@
-"""Miracle VM1 — a Discord front end for Docker-managed KVM virtual machines.
+#!/usr/bin/env python3
+"""NovaVPS - a premium Discord bot that deploys and manages VPS instances.
 
-Every machine is one container built from a QEMU-in-Docker image, so the guest
-has its own kernel, disk, RAM and CPU (and `free -h` / `df -h` / `neofetch`
-report *its* specs, never the host's).  The bot talks to Docker on the host and
-runs sshx inside the guest - there is no web panel and no SSH access for users.
+Run with:  python3 bot.py
+Install with:  ./auto.sh
 """
-
-from __future__ import annotations
-
 import asyncio
 import logging
 import sys
@@ -15,225 +11,166 @@ import sys
 import discord
 from discord.ext import commands
 
-from core import emoji
-from core.config import Settings
-from core.docker_manager import DockerManager, VPSRuntimeError
-from core.store import Store, VPS
-from core.ui import ManageView, configure, error_embed, set_brand_icon
-from core.utils import utcnow
+import config
+import utils
+from database import Database
+from vps_manager import VPSManager
 
-log = logging.getLogger("miracle")
+logging.basicConfig(
+    level=logging.INFO,
+    format="[%(asctime)s] %(levelname)-8s %(name)s: %(message)s",
+    datefmt="%H:%M:%S",
+)
+log = logging.getLogger("novavps")
 
-EXTENSIONS = ("cogs.general", "cogs.vps", "cogs.admin", "cogs.tasks")
+EXTENSIONS = ("cogs.core", "cogs.vps", "cogs.admin")
 
 
-class MiracleVM(commands.Bot):
-    def __init__(self, settings: Settings) -> None:
+class NovaVPS(commands.Bot):
+    def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
         intents.members = True
         super().__init__(
-            command_prefix=commands.when_mentioned_or(settings.prefix),
+            command_prefix=commands.when_mentioned_or(config.PREFIX),
             intents=intents,
             help_command=None,
             case_insensitive=True,
-            allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
-            owner_id=settings.owner_id,
+            strip_after_prefix=True,
+            allowed_mentions=discord.AllowedMentions(
+                everyone=False, roles=False, users=True),
         )
-        self.settings = settings
-        self.store = Store(settings.data_dir / "data.json")
-        self.docker = DockerManager(settings)
-        self.started_at = utcnow()
-        self.engine_version = "unavailable"
-        self._recovery: set[asyncio.Task] = set()
+        self.db = Database(config.DB_PATH)
+        self.vps = VPSManager(self.db)
+        self.launch_time = discord.utils.utcnow()
 
-    # ------------------------------------------------------------- lifecycle
-    async def setup_hook(self) -> None:
-        configure(self.settings)
-        emoji.check()
-        await self.store.load()
-        self.engine_version = await self.docker.version()
-        log.info("Docker engine: %s", self.engine_version)
-        for problem in await self.docker.diagnose():
-            log.warning("Engine problem: %s", problem)
-
+    # ------------------------------------------------------------- startup
+    async def setup_hook(self):
         for extension in EXTENSIONS:
             await self.load_extension(extension)
-        log.info("Loaded %d extension(s)", len(EXTENSIONS))
+            log.info("Loaded extension %s", extension)
 
-        # Persistent panels: one registered view per stored machine, so the
-        # buttons keep working after a restart instead of "session expired".
-        restored = 0
-        for vps in self.store.all():
-            try:
-                view = ManageView(self, vps.name)
-                view.apply_state(None)
-                self.add_view(view)
-                restored += 1
-            except ValueError:
-                log.warning("Could not restore the panel for %s", vps.name)
-        log.info("Restored %d control panel(s)", restored)
+        if await self.vps.available():
+            log.info("Docker engine found. VPS provisioning is ready.")
+            asyncio.create_task(self.vps.ensure_image())
+        else:
+            log.warning("Docker not found. Run ./auto.sh to install Docker.")
 
-    async def on_ready(self) -> None:
-        user = self.user
-        log.info("Miracle VM1 online as %s (id=%s)", user, getattr(user, "id", "?"))
-        if user is not None:
-            set_brand_icon(user.display_avatar.url)
-        # A host reboot stops nothing (the container restarts itself), but the
-        # guest still needs its hostname and sshx again.
-        for vps in self.store.all():
-            if vps.state == "running":
-                self.schedule_recovery(vps.name)
+        asyncio.create_task(self.expiry_watcher())
+
+    async def on_ready(self):
+        log.info("Logged in as %s (ID %s)", self.user, self.user.id)
+        log.info("Prefix: %s | Owner ID: %s", config.PREFIX,
+                 config.OWNER_ID or "not set")
+        log.info("Servers: %s", len(self.guilds))
         try:
             await self.change_presence(
                 activity=discord.Activity(
                     type=discord.ActivityType.watching,
-                    name=f"the machine fleet · {self.settings.prefix}help",
-                )
-            )
-        except discord.HTTPException:
+                    name="{0}help | VPS hosting".format(config.PREFIX)),
+                status=discord.Status.online)
+        except Exception:
+            pass
+        if not config.OWNER_ID:
+            log.warning("OWNER_ID is empty. Owner-only commands will not work.")
+
+    # ------------------------------------------------------------- helpers
+    async def log_embed(self, embed):
+        if not config.LOG_CHANNEL_ID:
+            return
+        channel = self.get_channel(config.LOG_CHANNEL_ID)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(config.LOG_CHANNEL_ID)
+            except Exception:
+                return
+        try:
+            await channel.send(embed=embed)
+        except Exception:
             pass
 
-    # --------------------------------------------------------------- helpers
-    def is_staff(self, user: discord.abc.User) -> bool:
-        return user.id == self.settings.owner_id or self.store.is_admin(user.id)
+    async def log_action(self, text):
+        log.info(text)
+        await self.log_embed(utils.card(
+            "{0} Action log".format(utils.EMOJI["sparkle"]), text))
 
-    def can_manage(self, user: discord.abc.User, vps: VPS) -> bool:
-        return user.id == vps.owner_id or self.is_staff(user)
-
-    async def limit_sessions(self, vps: VPS) -> int:
-        """Trim the oldest terminal when SSHX_MAX_SESSIONS is set.  0 = no limit."""
-        limit = self.settings.sshx_max_sessions
-        sessions = sorted(vps.sessions, key=lambda item: item.started_at)
-        if not limit or len(sessions) <= limit:
-            return 0
-        doomed = sessions[: len(sessions) - limit]
-        for session in doomed:
+    # -------------------------------------------------------------- expiry
+    async def expiry_watcher(self):
+        """Stop VPS that passed the expiry date and tell the owner."""
+        await self.wait_until_ready()
+        while not self.is_closed():
             try:
-                await self.docker.stop_session(vps, session.pid)
-            except VPSRuntimeError:
-                log.debug("Could not stop session %s", session.id, exc_info=True)
-        keep = [session for session in sessions if session not in doomed]
-        await self.store.drop_sessions(vps.name, keep=keep)
-        return len(doomed)
+                for row in self.db.expired_vps():
+                    try:
+                        await self.vps.stop(row)
+                    except Exception:
+                        pass
+                    row = self.db.update(row["id"], status="expired")
+                    try:
+                        owner = self.get_user(row["owner_id"]) or \
+                            await self.fetch_user(row["owner_id"])
+                        await owner.send(embed=utils.warn(
+                            "Your VPS `{0}` expired and is now stopped.\n"
+                            "Contact an admin to renew it.".format(
+                                row["label"]), "VPS expired"))
+                    except Exception:
+                        pass
+            except Exception:
+                log.exception("Expiry watcher failed")
+            await asyncio.sleep(300)
 
-    # ---------------------------------------------------------------- logging
-    @property
-    def log_path(self):
-        """The file the bot logs to (`data/miracle.log`)."""
-        return self.settings.data_dir / "miracle.log"
-
-    def default_hostname(self) -> str:
-        """Hostname new machines get (`>default hostname <name>` sets it)."""
-        return self.store.default_hostname.strip()
-
-    async def close(self) -> None:
-        await super().close()
-
-    def schedule_recovery(self, name: str) -> None:
-        """After a boot/resume, restore hostname + sshx once SSH is up."""
-        task = asyncio.create_task(self._recover(name))
-        self._recovery.add(task)
-        task.add_done_callback(self._recovery.discard)
-
-    async def _recover(self, name: str) -> None:
-        from core.provisioning import provision_vps
-
-        vps = self.store.get(name)
-        if vps is None:
-            return
-        try:
-            await provision_vps(self, vps, notify=False)
-        except Exception:  # noqa: BLE001 - recovery is best effort
-            log.warning("Guest recovery failed for %s", name, exc_info=True)
-
-    # ---------------------------------------------------------------- errors
-    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
-        if isinstance(error, commands.CommandInvokeError):
-            error = error.original  # type: ignore[assignment]
-
+    # -------------------------------------------------------------- errors
+    async def on_command_error(self, ctx, error):
         if isinstance(error, commands.CommandNotFound):
             return
+        if isinstance(error, (utils.NotAdmin, utils.NotOwner)):
+            return await ctx.send(embed=utils.fail(str(error)))
+        if isinstance(error, commands.MissingRequiredArgument):
+            return await ctx.send(embed=utils.warn(
+                "Missing `{0}`.\nUsage: `{1}{2}`".format(
+                    error.param.name, config.PREFIX,
+                    ctx.command.usage or ctx.command.qualified_name)))
+        if isinstance(error, (commands.BadArgument, commands.BadUnionArgument)):
+            return await ctx.send(embed=utils.warn(
+                "{0}\nUsage: `{1}{2}`".format(
+                    error, config.PREFIX,
+                    ctx.command.usage or ctx.command.qualified_name)))
+        if isinstance(error, commands.MemberNotFound):
+            return await ctx.send(embed=utils.warn(
+                "Member `{0}` not found. Mention the user.".format(
+                    error.argument)))
         if isinstance(error, commands.CommandOnCooldown):
-            await ctx.reply(
-                embed=error_embed("Slow down", f"Try again in **{error.retry_after:.0f}s**."),
-                mention_author=False,
-            )
-            return
+            return await ctx.send(embed=utils.warn(
+                "Slow down. Try again in `{0:.1f}s`.".format(
+                    error.retry_after)))
         if isinstance(error, commands.NoPrivateMessage):
-            await ctx.reply(embed=error_embed("Server only", "This command only works inside a server."))
-            return
-        if isinstance(error, commands.CheckFailure):
-            text = str(error) or "You don't have permission to use this command."
-            await ctx.reply(embed=error_embed("Not allowed", text), mention_author=False)
-            return
-        if isinstance(
-            error, (commands.MissingRequiredArgument, commands.BadArgument, commands.BadUnionArgument)
-        ):
-            await ctx.reply(
-                embed=error_embed(
-                    "Bad command", f"{error}\nUse `{ctx.prefix}help` to see the syntax."
-                ),
-                mention_author=False,
-            )
-            return
-        if isinstance(error, VPSRuntimeError):
-            await ctx.reply(embed=error_embed("Machine error", str(error)), mention_author=False)
-            return
-
-        log.error("Unhandled error in command %s", ctx.command, exc_info=error)
-        await ctx.reply(
-            embed=error_embed(
-                "Something went wrong", "The error was logged. Ask a bot admin to check the logs."
-            ),
-            mention_author=False,
-        )
-
-    async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
-        log.exception("Unhandled error in event %s", event_method)
+            return await ctx.send(embed=utils.fail(
+                "This command works in a server only."))
+        if isinstance(error, commands.CommandInvokeError):
+            log.exception("Command %s failed", ctx.command.qualified_name)
+            reason = str(error.original)[:300]
+            return await ctx.send(embed=utils.fail(
+                "`{0}` failed.\n```\n{1}\n```".format(
+                    ctx.command.qualified_name, reason)))
+        if isinstance(error, commands.CommandError):
+            return await ctx.send(embed=utils.fail(str(error)))
+        log.error("Unhandled error: %s", error)
 
 
-def main() -> None:
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-        datefmt="%Y-%m-%d %H:%M:%S",
-    )
-    try:
-        settings = Settings.from_env()
-    except RuntimeError as exc:
-        log.critical("Configuration error: %s", exc)
+def main():
+    if not config.TOKEN:
+        print("No token found. Run ./auto.sh first, or set TOKEN in .env")
         sys.exit(1)
-
-    logging.getLogger().setLevel(getattr(logging, settings.log_level, logging.INFO))
-    settings.data_dir.mkdir(parents=True, exist_ok=True)
-
-    # A real log file, so `>logs all` in Discord can show what the bot did even
-    # when it runs under systemd.  Rotated, so it can never fill the disk.
+    if not config.OWNER_ID:
+        print("Warning: OWNER_ID is not set. Owner commands will not work.")
+    bot = NovaVPS()
     try:
-        from logging.handlers import RotatingFileHandler
-
-        handler = RotatingFileHandler(
-            settings.data_dir / "miracle.log",
-            maxBytes=2_000_000,
-            backupCount=3,
-            encoding="utf-8",
-        )
-        handler.setFormatter(
-            logging.Formatter(
-                "%(asctime)s %(levelname)-8s %(name)s: %(message)s",
-                datefmt="%Y-%m-%d %H:%M:%S",
-            )
-        )
-        logging.getLogger().addHandler(handler)
-    except OSError as exc:  # read-only data dir: keep logging to the console
-        log.warning("Could not open the log file: %s", exc)
-
-    bot = MiracleVM(settings)
-    try:
-        bot.run(settings.token, log_handler=None)
+        bot.run(config.TOKEN, log_handler=None)
+    except discord.LoginFailure:
+        print("Discord rejected the token. Check TOKEN in .env")
+        sys.exit(1)
     except KeyboardInterrupt:
-        log.info("Interrupted, shutting down")
+        pass
 
 
 if __name__ == "__main__":

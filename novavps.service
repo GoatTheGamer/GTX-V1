@@ -1,0 +1,15 @@
+[Unit]
+Description=NovaVPS Discord bot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/novavps
+ExecStart=/opt/novavps/.venv/bin/python /opt/novavps/bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
