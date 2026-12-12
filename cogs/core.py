@@ -1,7 +1,6 @@
-"""General commands: help, ping, stats, uptime, nodeinfo and invite."""
+"""General commands: help, ping, stats, bio, uptime, nodeinfo and invite."""
 import os
 import platform
-import sys
 import time
 
 import discord
@@ -22,9 +21,10 @@ def help_pages(is_admin):
             (
                 "**{b}** is a premium VPS manager.\n"
                 "Prefix: `{p}`\n\n"
-                "{s} Create VPS instances in seconds\n"
+                "{s} KVM virtual machines with real IPv4 addresses\n"
+                "{s} Build a VPS in about a minute\n"
                 "{s} Start, stop and restart with buttons\n"
-                "{s} SSH access for every user\n"
+                "{s} One click terminal through sshx.io\n"
                 "{s} Renewal and expiry control\n\n"
                 "Use the menu below to browse commands."
             ).format(b=config.BOT_NAME, p=config.PREFIX, s=EMOJI["sparkle"]),
@@ -33,8 +33,8 @@ def help_pages(is_admin):
             EMOJI["vps"], "VPS",
             (
                 "`{p}vpslist`\n{C} List your VPS\n\n"
-                "`{p}manage [@user]`\n{C} Buttons: start, stop, restart, SSH\n\n"
-                "`{p}sshx [@user]`\n{C} Show SSH host, port and password\n\n"
+                "`{p}manage [@user]`\n{C} Buttons: start, stop, restart, SSHX\n\n"
+                "`{p}sshx [@user]`\n{C} Open an sshx.io terminal link\n\n"
                 "`{p}help`\n{C} This menu"
             ).format(p=config.PREFIX, C=EMOJI["arrow"]),
         ),
@@ -44,6 +44,7 @@ def help_pages(is_admin):
                 "`{p}ping`\n{C} Check bot latency\n\n"
                 "`{p}uptime`\n{C} Bot and node uptime\n\n"
                 "`{p}stats`\n{C} Bot statistics\n\n"
+                "`{p}bio`\n{C} Live fleet panel: running, stopped and more\n\n"
                 "`{p}invite`\n{C} Bot invite link (owner only)"
             ).format(p=config.PREFIX, C=EMOJI["arrow"]),
         ),
@@ -57,9 +58,10 @@ def help_pages(is_admin):
             "`{p}create @user [ram] [cores] [disk]`\n{C} Build a VPS (MB / vCPU / GB)\n\n"
             "`{p}delete @user`\n{C} Delete a VPS with confirmation\n\n"
             "`{p}renew [dm] @user`\n{C} Send a renewal DM to the user\n\n"
-            "`{p}reinstall @user`\n{C} Fresh OS and new password\n\n"
+            "`{p}reinstall @user`\n{C} Fresh disk and new machine\n\n"
             "`{p}suspend @user` / `{p}resume @user`\n{C} Lock or unlock a VPS\n\n"
-            "`{p}resetpw @user`\n{C} New root password\n\n"
+            "`{p}resetpw @user`\n{C} New root console password\n\n"
+            "`{p}extend @user [days]`\n{C} Add days without the DM\n\n"
             "`{p}info @user`\n{C} Full VPS details\n\n"
             "`{p}admin add|remove|list`\n{C} Manage bot admins"
         ).format(p=config.PREFIX, C=EMOJI["arrow"]),
@@ -67,8 +69,9 @@ def help_pages(is_admin):
     pages["node"] = (
         EMOJI["host"], "Node",
         (
-            "`{p}nodeinfo`\n{C} CPU, RAM, disk and Docker specs\n\n"
-            "`{p}stats`\n{C} VPS and user counts"
+            "`{p}nodeinfo`\n{C} CPU, RAM, disk, KVM and Docker specs\n\n"
+            "`{p}stats`\n{C} VPS and user counts\n\n"
+            "`{p}refresh`\n{C} Read the real machine state"
         ).format(p=config.PREFIX, C=EMOJI["arrow"]),
     )
     return pages
@@ -114,7 +117,7 @@ class HelpView(discord.ui.View):
 
 
 class Core(commands.Cog):
-    """Help, latency and node information."""
+    """Help, latency, bio and node information."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -179,6 +182,62 @@ class Core(commands.Cog):
             int(BOOT_TIME)), inline=True)
         await ctx.send(embed=embed)
 
+    @commands.command(name="bio", aliases=["botinfo", "about", "fleet"])
+    async def bio(self, ctx):
+        """Live panel: how many VMs run, how many stopped, and more."""
+        counts = self.bot.db.counts()
+        summary = await self.bot.vps.node_summary()
+        total = max(1, counts["total"])
+        embed = card(
+            "{0} {1} \u2022 Live Panel".format(EMOJI["crown"],
+                                               config.BOT_NAME),
+            "Everything about the fleet, updated live.")
+        embed.add_field(
+            name="{0} Running".format(utils.STATUS_EMOJI["running"]),
+            value="`{0}`".format(counts["online"]), inline=True)
+        embed.add_field(
+            name="{0} Stopped".format(utils.STATUS_EMOJI["stopped"]),
+            value="`{0}`".format(counts["stopped"]), inline=True)
+        embed.add_field(
+            name="{0} Suspended".format(utils.STATUS_EMOJI["suspended"]),
+            value="`{0}`".format(counts["suspended"]), inline=True)
+        embed.add_field(name="{0} Expired".format(EMOJI["clock"]),
+                        value="`{0}`".format(counts["expired"]), inline=True)
+        embed.add_field(name="{0} Total VPS".format(EMOJI["vps"]),
+                        value="`{0}`".format(counts["total"]), inline=True)
+        embed.add_field(name="{0} Owners".format(EMOJI["user"]),
+                        value="`{0}`".format(counts["owners"]), inline=True)
+        embed.add_field(
+            name="{0} Online share".format(EMOJI["stats"]),
+            value=utils.bar(counts["online"] * 100.0 / total),
+            inline=False)
+        embed.add_field(name="{0} Backend".format(EMOJI["kvm"]),
+                        value="`{0}`\n{1}".format(
+                            summary["title"],
+                            "KVM ready" if summary["kvm"] else
+                            (summary["reason"] or summary["detail"] or
+                             "Docker fallback")),
+                        inline=True)
+        embed.add_field(name="{0} Servers".format(EMOJI["net"]),
+                        value="`{0}`".format(len(self.bot.guilds)),
+                        inline=True)
+        embed.add_field(name="{0} Uptime".format(EMOJI["heart"]),
+                        value="`{0}`".format(utils.human_seconds(
+                            time.time() - BOOT_TIME)), inline=True)
+        embed.add_field(name="{0} IPv4 pool".format(EMOJI["link"]),
+                        value="`{0}`".format(str(config.NETWORK)),
+                        inline=True)
+        embed.add_field(name="{0} Prefix".format(EMOJI["terminal"]),
+                        value="`{0}`".format(config.PREFIX), inline=True)
+        embed.add_field(name="{0} Commands".format(EMOJI["list"]),
+                        value="`{0}`".format(len(set(
+                            self.bot.walk_commands()))), inline=True)
+        embed.add_field(name="Quick start",
+                        value="`{0}create @user` \u2022 `{0}manage` \u2022 "
+                              "`{0}sshx`".format(config.PREFIX),
+                        inline=False)
+        await ctx.send(embed=embed)
+
     @commands.command(name="stats", aliases=["statistics"])
     async def stats(self, ctx):
         """Show bot statistics."""
@@ -189,7 +248,7 @@ class Core(commands.Cog):
         embed.add_field(name="VPS", value="`{0}`".format(counts["total"]),
                         inline=True)
         embed.add_field(name="Running", value="`{0}`".format(
-            counts["running"]), inline=True)
+            counts["online"]), inline=True)
         embed.add_field(name="Stopped", value="`{0}`".format(
             counts["stopped"]), inline=True)
         embed.add_field(name="Owners", value="`{0}`".format(
@@ -215,7 +274,7 @@ class Core(commands.Cog):
         disk = psutil.disk_usage("/")
         load1, load5, load15 = os.getloadavg() if hasattr(os, "getloadavg") else (
             0, 0, 0)
-        docker = await self.bot.vps.docker_info()
+        summary = await self.bot.vps.node_summary()
         counts = self.bot.db.counts()
 
         embed = card("{0} Node Specifications".format(EMOJI["host"]),
@@ -250,15 +309,34 @@ class Core(commands.Cog):
         embed.add_field(name="{0} OS".format(EMOJI["os"]),
                         value="`{0}`".format(platform.platform()), inline=True)
         embed.add_field(
-            name="{0} Docker".format(EMOJI["vps"]),
-            value="version `{0}` \u2022 `{1}/{2}` containers running".format(
-                docker["version"], docker["running"], docker["total"]),
+            name="{0} VPS backend".format(EMOJI["kvm"]),
+            value="`{0}`\n{1}".format(
+                summary["title"],
+                summary["reason"] if not summary["ready"] else
+                summary["detail"]),
             inline=False)
         embed.add_field(
+            name="{0} KVM".format(EMOJI["zap"]),
+            value="`{0}`".format("yes, hardware acceleration"
+                                 if summary["kvm"] else "not used"),
+            inline=True)
+        embed.add_field(
+            name="{0} Docker".format(EMOJI["vps"]),
+            value="`{0}`".format("ready" if summary["docker_ready"]
+                                 else "not available"),
+            inline=True)
+        embed.add_field(
             name="{0} Bot fleet".format(EMOJI["list"]),
-            value="`{0}` VPS \u2022 `{1}` running \u2022 `{2}` owners".format(
-                counts["total"], counts["running"], counts["owners"]),
+            value="`{0}` VPS \u2022 `{1}` running \u2022 `{2}` stopped "
+                  "\u2022 `{3}` owners".format(
+                      counts["total"], counts["online"], counts["stopped"],
+                      counts["owners"]),
             inline=False)
+        embed.add_field(
+            name="{0} IPv4 pool".format(EMOJI["net"]),
+            value="`{0}` \u2022 `{1}` used".format(
+                config.NETWORK, counts["total"]),
+            inline=True)
         embed.add_field(
             name="{0} Runtime".format(EMOJI["settings"]),
             value="Python `{0}` \u2022 discord.py `{1}`".format(

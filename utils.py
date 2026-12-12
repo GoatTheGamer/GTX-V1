@@ -48,6 +48,7 @@ EMOJI = {
     "arrow": "\u27a1\ufe0f",
     "wave": "\U0001f44b",
     "terminal": "\U0001f4bb",
+    "kvm": "\u26a1",
 }
 
 GREEN = 0x57F287
@@ -63,6 +64,11 @@ STATUS_EMOJI = {
     "expired": "\U0001f7e4",
     "creating": "\U0001f7e1",
     "missing": "\u26ab",
+}
+
+BACKEND_LABEL = {
+    "qemu": "QEMU / KVM virtual machine",
+    "docker": "Docker container",
 }
 
 
@@ -124,8 +130,8 @@ def human_seconds(seconds):
 def bar(percent, length=10):
     percent = max(0.0, min(100.0, float(percent)))
     filled = int(round(length * percent / 100.0))
-    return "{0}{1} {2:.0f}%".format("\u25b0" * filled, "\u25b1" * (length - filled),
-                                    percent)
+    return "{0}{1} {2:.0f}%".format("\u25b0" * filled,
+                                    "\u25b1" * (length - filled), percent)
 
 
 def days_left(expires_at):
@@ -137,10 +143,11 @@ def days_left(expires_at):
     return int(math.ceil(seconds / 86400.0))
 
 
-def vps_card(row, ip=None, show_owner=True):
+def vps_card(row, show_owner=True):
     """Premium embed with all details of one VPS."""
     status = row["status"]
     emoji = STATUS_EMOJI.get(status, "\u26aa")
+    backend = BACKEND_LABEL.get(row.get("backend", ""), "Docker container")
     embed = card("{0} VPS {1}".format(EMOJI["vps"], row["label"]),
                  "`{0}` \u2022 {1} **{2}**".format(row["container"], emoji,
                                                    status.title()))
@@ -161,17 +168,16 @@ def vps_card(row, ip=None, show_owner=True):
         value="**RAM** `{0} MB`\n**CPU** `{1} vCore`\n**Disk** `{2} GB`".format(
             row["ram"], row["cores"], row["disk"]),
         inline=True)
-    if ip:
-        embed.add_field(
-            name="{0} Connection".format(EMOJI["net"]),
-            value="```\nssh {0}@{1} -p {2}\n```".format(
-                row["ssh_user"], ip, row["port"]),
-            inline=False)
-        embed.add_field(
-            name="{0} Login".format(EMOJI["key"]),
-            value="User `{0}` \u2022 Pass `{1}`".format(row["ssh_user"],
-                                                       row["password"]),
-            inline=False)
+    embed.add_field(
+        name="{0} IPv4 address".format(EMOJI["net"]),
+        value="`{0}`".format(row.get("ip") or "not set"), inline=True)
+    embed.add_field(name="{0} Machine".format(EMOJI["kvm"]),
+                    value="`{0}`".format(backend), inline=True)
+    embed.add_field(
+        name="{0} Access".format(EMOJI["link"]),
+        value=("Open the link from `{0}sshx` in your browser.\n"
+               "No SSH command needed.").format(config.PREFIX),
+        inline=False)
     embed.add_field(name="{0} Created".format(EMOJI["sparkle"]),
                     value="<t:{0}:R>".format(
                         int(datetime.fromisoformat(row["created_at"]).timestamp())),
@@ -183,17 +189,28 @@ def vps_card(row, ip=None, show_owner=True):
     return embed
 
 
-def ssh_block(row, ip):
-    return (
-        "```ini\n"
-        "Host    {ip}\n"
-        "Port    {port}\n"
-        "User    {user}\n"
-        "Pass    {password}\n"
-        "```\n"
-        "`ssh {user}@{ip} -p {port}`"
-    ).format(ip=ip, port=row["port"], user=row["ssh_user"],
-             password=row["password"])
+def sshx_card(row, link):
+    """Embed with the sshx.io link: the only way into the VPS."""
+    embed = card("{0} SSHX Access \u2022 {1}".format(EMOJI["link"],
+                                                     row["label"]),
+                 "**Your terminal link is ready.**")
+    embed.add_field(name="Link", value="[Open your VPS]({0})\n`{0}`".format(
+        link), inline=False)
+    embed.add_field(name="IPv4", value="`{0}`".format(
+        row.get("ip") or "not set"), inline=True)
+    embed.add_field(name="Machine",
+                    value="`{0}`".format(
+                        BACKEND_LABEL.get(row.get("backend", ""), "Docker")),
+                    inline=True)
+    embed.add_field(name="Expires",
+                    value="`{0}d` left".format(days_left(row["expires_at"])),
+                    inline=True)
+    embed.add_field(
+        name="Tip",
+        value=("The link is private and encrypted. Keep it for yourself.\n"
+               "Make a new link with `{0}sshx` at any time.").format(
+                   config.PREFIX), inline=False)
+    return embed
 
 
 # ---------------------------------------------------------------- checks
@@ -208,7 +225,7 @@ class NotOwner(commands.CheckFailure):
 async def is_admin(bot, user_id):
     if user_id == config.OWNER_ID:
         return True
-    return await bot.db.is_admin(user_id)
+    return bot.db.is_admin(user_id)
 
 
 def admin_only():

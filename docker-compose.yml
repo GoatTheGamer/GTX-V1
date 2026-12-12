@@ -1,15 +1,23 @@
+name: goatthebot
+
 services:
-  novavps:
+  goatthebot:
     build: .
-    image: novavps:latest
-    container_name: novavps-bot
+    image: goatthebot:latest
+    container_name: goatthebot
     restart: unless-stopped
     env_file:
       - .env
     volumes:
-      # The bot must control the host Docker engine
+      # The bot must control the host Docker engine and the VM disks
       - /var/run/docker.sock:/var/run/docker.sock
       - ./data:/app/data
+    # QEMU/KVM inside a container needs these two lines.
+    # Remove them if you set VPS_BACKEND=docker in .env.
+    devices:
+      - /dev/kvm:/dev/kvm
+    # group_add:
+    #   - "107"   # host kvm group id, check with: getent group kvm
     logging:
       driver: json-file
       options:

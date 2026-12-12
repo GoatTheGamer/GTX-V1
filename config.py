@@ -1,8 +1,9 @@
-"""NovaVPS configuration.
+"""GoatTheBot configuration.
 
 Values come from the environment, or from the .env file next to this file.
 auto.sh writes the .env file for you.
 """
+import ipaddress
 import os
 from pathlib import Path
 
@@ -45,22 +46,56 @@ def _color(name, default="0x5865F2"):
 TOKEN = _str("TOKEN") or _str("DISCORD_TOKEN")
 OWNER_ID = _int("OWNER_ID", 0)
 
-BOT_NAME = _str("BOT_NAME", "NovaVPS")
+BOT_NAME = _str("BOT_NAME", "GoatTheBot")
 PREFIX = _str("PREFIX", "<") or "<"
 EMBED_COLOR = _color("EMBED_COLOR", "0x5865F2")
-FOOTER_TEXT = _str("FOOTER_TEXT", "NovaVPS | Premium VPS Hosting")
+FOOTER_TEXT = _str("FOOTER_TEXT", "GoatTheBot | Premium VPS Hosting")
 SUPPORT_URL = _str("SUPPORT_URL", "")
 LOG_CHANNEL_ID = _int("LOG_CHANNEL_ID", 0)
 INVITE_PERMISSIONS = _int("INVITE_PERMISSIONS", 8)
 
 # Storage
-DB_PATH = Path(_str("DB_PATH", str(BASE_DIR / "data" / "novavps.db")))
+DB_PATH = Path(_str("DB_PATH", str(BASE_DIR / "data" / "goatthebot.db")))
 
-# Node / network
+# ---------------------------------------------------------------- backend
+# auto  : KVM/QEMU when /dev/kvm exists, otherwise Docker
+# qemu  : always QEMU with KVM (fails with a clear message if no KVM)
+# docker: always Docker containers
+VPS_BACKEND = (_str("VPS_BACKEND", "auto") or "auto").lower()
+
+# ------------------------------------------------------------- networking
+# Every VPS gets one random IPv4 address from this private network.
+NET_SUBNET = _str("NET_SUBNET", "10.66.0.0/24")
+IP_RANGE_LOW = _int("IP_RANGE_LOW", 20)
+IP_RANGE_HIGH = _int("IP_RANGE_HIGH", 250)
+
 PUBLIC_IP = _str("PUBLIC_IP", "")
 SSH_CONTAINER_PORT = _int("SSH_CONTAINER_PORT", 2222)
 PORT_RANGE_LOW = _int("PORT_RANGE_LOW", 21000)
 PORT_RANGE_HIGH = _int("PORT_RANGE_HIGH", 29999)
+
+# Docker network used by the container backend
+DOCKER_NETWORK = _str("DOCKER_NETWORK", "goatthebot-net")
+
+# ---------------------------------------------------------------- sshx.io
+# Access is only through sshx. The bot starts an sshx session inside the
+# VPS and gives the user the https://sshx.io/s/... link.
+SSHX_INSTALL_URL = _str("SSHX_INSTALL_URL", "https://sshx.io/get")
+SSHX_WAIT_SECONDS = _int("SSHX_WAIT_SECONDS", 25)
+
+# ------------------------------------------------------------- QEMU / KVM
+QEMU_BINARY = _str("QEMU_BINARY", "qemu-system-x86_64")
+QEMU_IMG = _str("QEMU_IMG", "qemu-img")
+QEMU_DIR = Path(_str("QEMU_DIR", str(BASE_DIR / "data" / "qemu")))
+QEMU_BASE_IMAGE = _str("QEMU_BASE_IMAGE", "base-cloud.qcow2")
+QEMU_IMAGE_URL = _str(
+    "QEMU_IMAGE_URL",
+    "https://cloud.debian.org/images/cloud/bookworm/latest/"
+    "debian-12-genericcloud-amd64.qcow2",
+)
+QEMU_KEY = Path(_str("QEMU_KEY", str(BASE_DIR / "data" / "keys" / "vm_ed25519")))
+QEMU_CPU_MODE = _str("QEMU_CPU_MODE", "host")
+QEMU_BOOT_TIMEOUT = _int("QEMU_BOOT_TIMEOUT", 120)
 
 # Default plan
 DEFAULT_RAM = _int("DEFAULT_RAM", 1024)          # megabytes
@@ -81,3 +116,19 @@ MAX_DISK = _int("MAX_DISK", 200)
 # Time
 VPS_TTL_DAYS = _int("VPS_TTL_DAYS", 30)
 RENEW_DAYS = _int("RENEW_DAYS", 30)
+
+
+def _network():
+    try:
+        return ipaddress.ip_network(NET_SUBNET, strict=False)
+    except ValueError:
+        return ipaddress.ip_network("10.66.0.0/24")
+
+
+NETWORK = _network()
+NET_PREFIX = str(NETWORK.network_address).rsplit(".", 1)[0]
+NET_GATEWAY = _str("NET_GATEWAY", str(NETWORK.network_address + 1))
+
+
+def net_mask():
+    return str(NETWORK.netmask)

@@ -1,1 +1,1 @@
-"""Cog package for NovaVPS."""
+"""Cog package for GoatTheBot."""

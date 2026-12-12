@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS vps (
     cores       INTEGER NOT NULL,
     disk        INTEGER NOT NULL,
     port        INTEGER NOT NULL UNIQUE,
+    ip          TEXT    NOT NULL DEFAULT '',
+    backend     TEXT    NOT NULL DEFAULT 'docker',
+    sshx_url    TEXT    NOT NULL DEFAULT '',
     status      TEXT    NOT NULL DEFAULT 'creating',
     created_at  TEXT    NOT NULL,
     expires_at  TEXT    NOT NULL
@@ -36,7 +39,15 @@ CREATE TABLE IF NOT EXISTS meta (
 
 COLUMNS = {
     "owner_id", "owner_name", "label", "container", "ssh_user", "password",
-    "ram", "cores", "disk", "port", "status", "created_at", "expires_at",
+    "ram", "cores", "disk", "port", "ip", "backend", "sshx_url", "status",
+    "created_at", "expires_at",
+}
+
+# Columns added after the first release. Old databases get them here.
+MIGRATIONS = {
+    "ip": "TEXT NOT NULL DEFAULT ''",
+    "backend": "TEXT NOT NULL DEFAULT 'docker'",
+    "sshx_url": "TEXT NOT NULL DEFAULT ''",
 }
 
 
@@ -65,6 +76,12 @@ class Database:
         self._lock = threading.Lock()
         with self._cursor() as cur:
             cur.executescript(SCHEMA)
+            cur.execute("PRAGMA table_info(vps)")
+            have = {row[1] for row in cur.fetchall()}
+            for name, spec in MIGRATIONS.items():
+                if name not in have:
+                    cur.execute("ALTER TABLE vps ADD COLUMN {0} {1}".format(
+                        name, spec))
 
     def _cursor(self):
         conn = sqlite3.connect(self.path, timeout=30)
@@ -74,15 +91,17 @@ class Database:
     # ------------------------------------------------------------------ vps
     def create_vps(self, owner_id, owner_name, label, container, password,
                    ram, cores, disk, port, status="creating", days=30,
-                   ssh_user="root"):
+                   ssh_user="root", ip="", backend="docker"):
         now = utcnow()
         with self._lock, self._cursor() as cur:
             cur.execute(
                 "INSERT INTO vps (owner_id, owner_name, label, container, ssh_user,"
-                " password, ram, cores, disk, port, status, created_at, expires_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " password, ram, cores, disk, port, ip, backend, status,"
+                " created_at, expires_at)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (owner_id, owner_name, label, container, ssh_user, password, ram,
-                 cores, disk, port, status, to_iso(now), to_iso(in_days(days))),
+                 cores, disk, port, ip, backend, status, to_iso(now),
+                 to_iso(in_days(days))),
             )
             # Read the row on the same connection: a second connection would
             # not see the row before this transaction commits.
@@ -141,6 +160,11 @@ class Database:
             cur.execute("SELECT port FROM vps")
             return {r[0] for r in cur.fetchall()}
 
+    def used_ips(self):
+        with self._cursor() as cur:
+            cur.execute("SELECT ip FROM vps WHERE ip != ''")
+            return {r[0] for r in cur.fetchall()}
+
     def counts(self):
         with self._cursor() as cur:
             cur.execute("SELECT status, COUNT(*) FROM vps GROUP BY status")
@@ -151,11 +175,16 @@ class Database:
             owners = cur.fetchone()[0]
             cur.execute("SELECT COUNT(*) FROM admins")
             admins = cur.fetchone()[0]
+        online = by_status.get("running", 0)
+        offline = (by_status.get("stopped", 0) + by_status.get("suspended", 0)
+                   + by_status.get("expired", 0))
         return {
             "total": total,
             "owners": owners,
             "admins": admins,
-            "running": by_status.get("running", 0),
+            "online": online,
+            "offline": offline,
+            "running": online,
             "stopped": by_status.get("stopped", 0),
             "suspended": by_status.get("suspended", 0),
             "expired": by_status.get("expired", 0),

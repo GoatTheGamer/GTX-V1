@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""NovaVPS - a premium Discord bot that deploys and manages VPS instances.
+"""GoatTheBot - a premium Discord bot that deploys and manages VPS.
 
 Run with:  python3 bot.py
-Install with:  ./auto.sh
+Install with:  bash auto.sh
 """
 import asyncio
 import logging
@@ -21,12 +21,18 @@ logging.basicConfig(
     format="[%(asctime)s] %(levelname)-8s %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
-log = logging.getLogger("novavps")
+log = logging.getLogger("goatthebot")
 
 EXTENSIONS = ("cogs.core", "cogs.vps", "cogs.admin")
 
+ACTIVITY_KIND = {
+    "watching": discord.ActivityType.watching,
+    "playing": discord.ActivityType.playing,
+    "listening": discord.ActivityType.listening,
+}
 
-class NovaVPS(commands.Bot):
+
+class GoatTheBot(commands.Bot):
     def __init__(self):
         intents = discord.Intents.default()
         intents.message_content = True
@@ -50,29 +56,62 @@ class NovaVPS(commands.Bot):
             await self.load_extension(extension)
             log.info("Loaded extension %s", extension)
 
-        if await self.vps.available():
-            log.info("Docker engine found. VPS provisioning is ready.")
-            asyncio.create_task(self.vps.ensure_image())
-        else:
-            log.warning("Docker not found. Run ./auto.sh to install Docker.")
-
+        asyncio.create_task(self.vps.warmup())
         asyncio.create_task(self.expiry_watcher())
+        asyncio.create_task(self.presence_watcher())
 
     async def on_ready(self):
         log.info("Logged in as %s (ID %s)", self.user, self.user.id)
-        log.info("Prefix: %s | Owner ID: %s", config.PREFIX,
-                 config.OWNER_ID or "not set")
+        log.info("Bot name: %s | Prefix: %s | Owner ID: %s",
+                 config.BOT_NAME, config.PREFIX, config.OWNER_ID or "not set")
         log.info("Servers: %s", len(self.guilds))
-        try:
-            await self.change_presence(
-                activity=discord.Activity(
-                    type=discord.ActivityType.watching,
-                    name="{0}help | VPS hosting".format(config.PREFIX)),
-                status=discord.Status.online)
-        except Exception:
-            pass
+        backend = await self.vps.node_summary()
+        if backend["ready"]:
+            log.info("VPS backend ready: %s", backend["title"])
+        else:
+            log.warning("VPS backend %s is not ready: %s",
+                        backend["title"], backend["reason"] or backend["detail"])
         if not config.OWNER_ID:
             log.warning("OWNER_ID is empty. Owner-only commands will not work.")
+        await self.show_presence(0)
+
+    # ----------------------------------------------------------- presence
+    async def show_presence(self, step=0):
+        """Put live VPS numbers in the bot status (its 'bio')."""
+        counts = self.db.counts()
+        choices = [
+            ("watching", "{0} online | {1} stopped".format(
+                counts["online"], counts["offline"])),
+            ("playing", "{0} | {1} VPS".format(
+                config.BOT_NAME, counts["total"])),
+            ("watching", "{0}help | {1} running".format(
+                config.PREFIX, counts["online"])),
+            ("listening", "Premium VPS | {0} owners".format(
+                counts["owners"])),
+            ("playing", "{0} VPS | {1} admins".format(
+                counts["total"], counts["admins"])),
+        ]
+        kind, text = choices[step % len(choices)]
+        status = [discord.Status.online, discord.Status.idle,
+                  discord.Status.dnd][step % 3]
+        try:
+            await self.change_presence(
+                activity=discord.Activity(type=ACTIVITY_KIND[kind],
+                                          name=text[:128]),
+                status=status)
+        except Exception:
+            pass
+
+    async def presence_watcher(self):
+        await self.wait_until_ready()
+        step = 0
+        while not self.is_closed():
+            try:
+                await self.show_presence(step)
+                step += 1
+            except Exception:
+                log.exception("Presence update failed")
+            await asyncio.sleep(45)
 
     # ------------------------------------------------------------- helpers
     async def log_embed(self, embed):
@@ -159,11 +198,11 @@ class NovaVPS(commands.Bot):
 
 def main():
     if not config.TOKEN:
-        print("No token found. Run ./auto.sh first, or set TOKEN in .env")
+        print("No token found. Run `bash auto.sh` first, or set TOKEN in .env")
         sys.exit(1)
     if not config.OWNER_ID:
         print("Warning: OWNER_ID is not set. Owner commands will not work.")
-    bot = NovaVPS()
+    bot = GoatTheBot()
     try:
         bot.run(config.TOKEN, log_handler=None)
     except discord.LoginFailure:

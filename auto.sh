@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =====================================================================
-#  NovaVPS installer
-#  Installs python3, pip, Docker, the Python requirements, asks for the
-#  bot token and owner ID, writes .env and installs a systemd service.
+#  GoatTheBot installer
+#  Installs python3, pip, KVM/QEMU, Docker, the Python requirements,
+#  asks for the bot token and owner ID, writes .env and starts the bot
+#  with `python3 bot.py`. No systemd is used.
 #  Run:  bash auto.sh     (root or sudo)
 # =====================================================================
 set -Eeuo pipefail
@@ -42,11 +43,12 @@ confirm() {
 banner() {
   printf '%b\n' "${BLUE}"
   cat <<'EOF'
-   _  _ _____ _   _  ___  _   _ ___ ___
-  | \| | ____| | | |/ _ \| | | | _ \ __|
-  | .` |  _| | |_| | (_) | |_| |  _/\ \_
-  |_|\_|____|  \___/ \___/ \___/|_|  |___|
-        premium discord vps manager
+   ____              _____ _          ____        _
+  / ___| ___   __ _ |_   _| |__   ___| __ )  ___ | |_
+ | |  _ / _ \ / _` |  | | | '_ \ / _ \  _ \ / _ \| __|
+ | |_| | (_) | (_| |  | | | | | |  __/ |_) | (_) | |_
+  \____|\___/ \__,_|  |_| |_| |_|\___|____/ \___/ \__|
+        premium discord vps manager  |  python3 bot.py
 EOF
   printf '%b\n' "${NC}"
 }
@@ -54,10 +56,10 @@ EOF
 # --------------------------------------------------------------- root
 if [ "${EUID}" -ne 0 ]; then
   if command -v sudo >/dev/null 2>&1; then
-    warn "Root is needed for packages and the service. Asking sudo..."
+    warn "Root is needed for packages. Asking sudo..."
     exec sudo -E bash "$0" "$@"
   fi
-  warn "Not root. Package and service steps may fail."
+  warn "Not root. Package steps may fail."
 fi
 
 banner
@@ -94,12 +96,49 @@ if ! command -v curl >/dev/null 2>&1; then
 fi
 say "Python: $(python3 --version 2>&1)"
 
+# ------------------------------------------------------------ KVM / QEMU
+step "KVM and QEMU"
+if command -v qemu-system-x86_64 >/dev/null 2>&1 && command -v qemu-img >/dev/null 2>&1; then
+  say "QEMU is already installed: $(qemu-system-x86_64 --version | head -n1)"
+else
+  info "QEMU makes a full virtual machine for each VPS."
+  if confirm "Install QEMU and the ISO tools now?"; then
+    if command -v apt-get >/dev/null 2>&1; then
+      install_pkgs qemu-system-x86 qemu-utils cloud-image-utils genisoimage \
+        openssh-client || warn "Some QEMU packages failed."
+    elif command -v dnf >/dev/null 2>&1 || command -v yum >/dev/null 2>&1; then
+      install_pkgs qemu-kvm qemu-img cloud-utils genisoimage openssh-clients \
+        || warn "Some QEMU packages failed."
+    elif command -v apk >/dev/null 2>&1; then
+      install_pkgs qemu-system-x86_64 qemu-img qemu-img-tools openssh-client \
+        || warn "Some QEMU packages failed."
+    elif command -v pacman >/dev/null 2>&1; then
+      install_pkgs qemu-desktop qemu-img cdrtools openssh \
+        || warn "Some QEMU packages failed."
+    else
+      warn "Install QEMU by hand: qemu-system-x86_64, qemu-img, an ISO tool."
+    fi
+  else
+    warn "Skipped. VPS creation falls back to Docker without QEMU."
+  fi
+fi
+
+if [ -e /dev/kvm ]; then
+  say "KVM is present: /dev/kvm"
+  if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+    warn "/dev/kvm is not readable for this user. Run as root or add the user to group kvm."
+  fi
+else
+  warn "/dev/kvm is missing. The bot falls back to Docker containers."
+  warn "Most cheap VPS do not offer KVM. That is fine: Docker still works."
+fi
+
 # -------------------------------------------------------------- docker
-step "Docker"
+step "Docker (fallback backend)"
 if command -v docker >/dev/null 2>&1; then
   say "Docker is already installed: $(docker --version 2>/dev/null || echo unknown)"
 else
-  warn "Docker is missing. The bot needs it to build VPS containers."
+  warn "Docker is used when KVM is not available."
   if confirm "Install Docker now?"; then
     if command -v curl >/dev/null 2>&1; then
       curl -fsSL https://get.docker.com | sh
@@ -107,10 +146,11 @@ else
       install_pkgs docker.io || die "Could not install Docker."
     fi
   else
-    warn "You can install Docker later. Creating VPS will fail until then."
+    warn "You can install Docker later. The Docker backend will not work."
   fi
 fi
 if command -v systemctl >/dev/null 2>&1 && command -v docker >/dev/null 2>&1; then
+  # Start the Docker engine only. The bot itself does not use systemd.
   systemctl enable --now docker >/dev/null 2>&1 || true
 fi
 
@@ -122,7 +162,7 @@ fi
 .venv/bin/python -m pip install --upgrade pip wheel >/dev/null 2>&1 || true
 .venv/bin/pip install -q -r requirements.txt || die "pip install failed."
 say "Installed: $(.venv/bin/pip list 2>/dev/null | grep -Ei 'discord|psutil|dotenv' | tr '\n' ' ')"
-mkdir -p data
+mkdir -p data data/keys data/qemu logs
 
 # ---------------------------------------------------------------- .env
 step "Bot settings"
@@ -147,8 +187,10 @@ if [ "$write_env" -eq 1 ]; then
       *) break ;;
     esac
   done
-  BOT_NAME="$(ask 'Bot name' 'NovaVPS')"
+  BOT_NAME="$(ask 'Bot name' 'GoatTheBot')"
   PREFIX="$(ask 'Command prefix' '<')"
+  VPS_BACKEND="$(ask 'VPS backend: auto, qemu or docker' 'auto')"
+  NET_SUBNET="$(ask 'IPv4 network for the VPS (random address inside)' '10.66.0.0/24')"
   PUBLIC_IP="$(ask 'Public IP of this node (empty = auto detect)' '')"
   LOG_CHANNEL_ID="$(ask 'Log channel ID (0 = off)' '0')"
   SUPPORT_URL="$(ask 'Support server invite (empty = none)' '')"
@@ -168,6 +210,25 @@ FOOTER_TEXT=${BOT_NAME} | Premium VPS Hosting
 PUBLIC_IP=${PUBLIC_IP}
 LOG_CHANNEL_ID=${LOG_CHANNEL_ID}
 SUPPORT_URL=${SUPPORT_URL}
+
+# auto, qemu or docker
+VPS_BACKEND=${VPS_BACKEND}
+
+# every VPS gets one random IPv4 inside this network
+NET_SUBNET=${NET_SUBNET}
+IP_RANGE_LOW=20
+IP_RANGE_HIGH=250
+DOCKER_NETWORK=goatthebot-net
+
+# KVM / QEMU
+QEMU_BINARY=qemu-system-x86_64
+QEMU_IMG=qemu-img
+QEMU_CPU_MODE=host
+QEMU_BOOT_TIMEOUT=120
+QEMU_IMAGE_URL=https://cloud.debian.org/images/cloud/bookworm/latest/debian-12-genericcloud-amd64.qcow2
+
+# sshx.io is the only way in
+SSHX_WAIT_SECONDS=25
 
 DEFAULT_RAM=${DEFAULT_RAM}
 DEFAULT_CORES=${DEFAULT_CORES}
@@ -193,60 +254,53 @@ EOF
   say ".env written."
 fi
 
-# ------------------------------------------------------------- service
-setup_service() {
-  local unit=/etc/systemd/system/novavps.service
-  cat > "$unit" <<EOF
-[Unit]
-Description=NovaVPS Discord bot
-After=network-online.target docker.service
-Wants=network-online.target
-
-[Service]
-Type=simple
-WorkingDirectory=${DIR}
-ExecStart=${DIR}/.venv/bin/python ${DIR}/bot.py
-Restart=always
-RestartSec=5
-Environment=PYTHONUNBUFFERED=1
-NoNewPrivileges=false
-
-[Install]
-WantedBy=multi-user.target
-EOF
-  systemctl daemon-reload
-  systemctl enable novavps >/dev/null 2>&1 || true
-  systemctl restart novavps
+# --------------------------------------------------------------- start
+step "Start the bot"
+stop_running() {
+  if [ -f data/bot.pid ]; then
+    local pid
+    pid="$(cat data/bot.pid 2>/dev/null || true)"
+    if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+      info "Stopping the old bot process ${pid}..."
+      kill "${pid}" 2>/dev/null || true
+      sleep 2
+    fi
+    rm -f data/bot.pid
+  fi
 }
 
-step "Service"
-if command -v systemctl >/dev/null 2>&1 && [ "${EUID}" -eq 0 ]; then
-  if confirm "Install and start the systemd service (recommended)?"; then
-    setup_service
-    say "Service 'novavps' started."
-    info "Logs:      journalctl -u novavps -f"
-    info "Restart:   systemctl restart novavps"
-    info "Stop:      systemctl stop novavps"
-  else
-    info "Start by hand with:  .venv/bin/python bot.py"
-  fi
+stop_running
+nohup .venv/bin/python bot.py >> logs/bot.log 2>&1 &
+echo $! > data/bot.pid
+sleep 4
+
+if kill -0 "$(cat data/bot.pid)" 2>/dev/null; then
+  say "Bot started with python3 bot.py (PID $(cat data/bot.pid))."
+  info "Log:      tail -n 40 ${DIR}/logs/bot.log"
+  info "Stop:     bash stop.sh"
+  info "Start:    bash start.sh"
 else
-  info "systemd is not available. Start by hand:  .venv/bin/python bot.py"
+  warn "The bot stopped at once. Last log lines:"
+  tail -n 25 logs/bot.log || true
 fi
 
 # -------------------------------------------------------------- summary
 step "Done"
 cat <<EOF
 
-  ${BOLD}NovaVPS is installed in:${NC} ${DIR}
+  ${BOLD}GoatTheBot is installed in:${NC} ${DIR}
   ${BOLD}Prefix:${NC} ${PREFIX}
-  ${BOLD}Database:${NC} ${DIR}/data/novavps.db
+  ${BOLD}Database:${NC} ${DIR}/data/goatthebot.db
+  ${BOLD}Run command:${NC} ${DIR}/.venv/bin/python bot.py
+  ${BOLD}Background:${NC} bash start.sh   (stop: bash stop.sh)
 
   ${BOLD}Next steps${NC}
   1. In the Discord developer portal open Bot -> Privileged Gateway Intents
      and turn ON:  MESSAGE CONTENT INTENT  and  SERVER MEMBERS INTENT.
   2. Invite the bot with the 'bot' + 'applications.commands' scopes.
-  3. In Discord type:  ${PREFIX}help
+  3. In Discord type:  ${PREFIX}help   and   ${PREFIX}bio
 
-  Check status:  systemctl status novavps --no-pager
+  ${BOLD}Access${NC}
+  Users open their VPS with ${PREFIX}sshx, which gives an sshx.io link.
+  There is no SSH command and no port to open.
 EOF

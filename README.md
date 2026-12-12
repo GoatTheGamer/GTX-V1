@@ -1,21 +1,29 @@
-# NovaVPS
+# GoatTheBot
 
-A premium Discord bot that deploys and controls VPS instances with Docker.
-It runs on plain Python 3, needs no KVM and starts a new VPS in seconds.
+A premium Discord bot that builds and controls VPS machines. The bot is
+**GoatTheBot**, it runs with `python3 bot.py`, and the prefix is `<`.
 
-Prefix: `<`
+Every VPS is a real virtual machine with **QEMU + KVM** (or a Docker
+container when the host has no KVM). Each VPS gets its own **random IPv4
+address**, and users enter it **only through an sshx.io link**. There is no
+`ssh root@ip` and no port to open.
 
 ## Features
 
-- Create a VPS for any user with one command
-- Control panel with buttons: start, stop, restart, SSH
-- SSH details, password reset and clean reinstall
+- `<create @user` builds a VPS in about a minute
+- QEMU + KVM virtual machines, Docker containers as fallback
+- One random IPv4 address per VPS, from `NET_SUBNET`
+- Access only through `https://sshx.io/s/...` links
+- Control panel with buttons: start, stop, restart, SSHX
 - Expiry date, renewal direct message with a button, auto stop on expiry
-- Node information: CPU, RAM, disk, load, Docker
-- Bot admins, action log channel and premium embeds with standard emojis
-- Installer script that does everything, plus Docker and systemd support
+- Live status in the bot presence: running and stopped VM counts
+- `<bio` panel with running / stopped / suspended / expired and more
+- Node information: CPU, RAM, disk, load, KVM, Docker
+- Bot admins, action log channel, premium embeds with standard emojis
+- `auto.sh` installs everything and starts the bot with `python3 bot.py`
+- **No systemd.** Use `bash start.sh` and `bash stop.sh`
 
-## Quick start (VPS, no KVM needed)
+## Quick start
 
 ```bash
 unzip novavps.zip && cd novavps
@@ -24,52 +32,87 @@ bash auto.sh
 
 `auto.sh` does these steps:
 
-1. Installs `python3`, `pip`, `venv` and Docker (if you agree)
-2. Creates `.venv` and installs `requirements.txt`
-3. Asks for the token, owner ID, prefix and default plan
-4. Writes `.env` (mode 600)
-5. Installs and starts the systemd service `novavps`
+1. Installs `python3`, `pip`, `venv`, QEMU/KVM tools and Docker
+2. Checks `/dev/kvm` and warns when KVM is missing
+3. Creates `.venv` and installs `requirements.txt`
+4. Asks for the token, owner ID, backend, IPv4 network and default plan
+5. Writes `.env` (mode 600)
+6. Stops an old bot process and runs `.venv/bin/python bot.py` in the
+   background with a PID file
 
 After that, turn on the two privileged intents in the Discord developer
 portal (Bot tab): **MESSAGE CONTENT INTENT** and **SERVER MEMBERS INTENT**.
 Prefix commands do not work without the message content intent.
+
+Start and stop later:
+
+```bash
+bash start.sh     # background start, logs/bot.log
+bash stop.sh      # stop
+.venv/bin/python bot.py   # run in the foreground
+```
 
 ## Commands
 
 | Command | Who | What it does |
 | --- | --- | --- |
 | `<help` | all | Command menu, or `<help <command>` |
-| `<vpslist` | all | List your VPS |
-| `<manage` | all | Panel: start, stop, restart, SSH |
-| `<sshx` | all | SSH host, port, user, password |
+| `<vpslist` | all | List your VPS with IPv4 and status |
+| `<manage` | all | Panel: start, stop, restart, SSHX |
+| `<sshx` | all | Open an sshx.io terminal link |
+| `<bio` | all | Live panel: running, stopped, owners, backend |
 | `<create @user [ram] [cores] [disk]` | admin | Build a VPS (MB / vCPU / GB) |
 | `<delete @user` | admin | Delete a VPS (with confirmation) |
 | `<renew dm @user` | admin | Send a renewal DM with a button |
 | `<extend @user [days]` | admin | Add days without the DM |
-| `<reinstall @user` | admin | Clean rebuild and new password |
+| `<reinstall @user` | admin | Clean rebuild on a fresh disk |
 | `<suspend @user` / `<resume @user` | admin | Lock or unlock a VPS |
-| `<resetpw @user` | admin | New random password |
+| `<resetpw @user` | admin | New root console password |
 | `<info @user` | admin | Full VPS details |
-| `<refresh` | admin | Read real container state |
+| `<refresh` | admin | Read the real machine state |
 | `<nodeinfo` | admin | All specs of this node |
 | `<admin add/remove/list` | admin | Manage bot admins |
 | `<stats`, `<ping`, `<uptime`, `<support` | all | Bot information |
 | `<invite` | owner | Bot invite link |
 
 Aliases: `<list`, `<myvps`, `<servers`, `<panel`, `<control`, `<ssh`,
-`<deploy`, `<new`, `<destroy`, `<rebuild`, `<lock`, `<unlock`, `<password`.
+`<deploy`, `<new`, `<destroy`, `<rebuild`, `<lock`, `<unlock`, `<password`,
+`<botinfo`, `<about`, `<fleet`.
 
 ## How a VPS works
 
-Each VPS is one Docker container that runs an SSH server
-(`lscr.io/linuxserver/openssh-server`). The bot gives the container:
+### QEMU + KVM (default when `/dev/kvm` exists)
 
-- a RAM limit and a CPU limit (`--memory`, `--cpus`)
-- a disk limit (`--storage-opt size=` when the node supports it)
-- one free host port that is mapped to the container port 2222
-- a random root password
+1. The bot allocates one random IPv4 address from `NET_SUBNET`
+2. It builds a qcow2 disk from a Debian cloud image
+3. Cloud-init sets the hostname, the root password and the bot SSH key
+4. QEMU boots the VM with `-enable-kvm -smp N -m RAM`
+5. The VM gets the address through QEMU user networking
+6. The bot logs in with its own key and starts `sshx` inside the VM
+7. You get `https://sshx.io/s/...` and a full root shell in the browser
 
-The user logs in with `ssh root@NODE_IP -p PORT`. No KVM, no VM boot time.
+### Docker (fallback, no KVM needed)
+
+1. Random IPv4 from the same pool, on the `goatthebot-net` network
+2. One container per VPS with RAM, CPU and disk limits
+3. The bot starts `sshx` inside the container
+4. You get the same sshx.io link
+
+`VPS_BACKEND=auto` picks QEMU when KVM is ready and Docker when it is not.
+Set `VPS_BACKEND=qemu` to require KVM, or `VPS_BACKEND=docker` to force
+Docker.
+
+## Access: sshx only
+
+`<sshx` runs the sshx client inside the machine and returns a private,
+encrypted link:
+
+```
+https://sshx.io/s/AbC123XyZ#key
+```
+
+Open it in any browser to get the terminal. The link dies when the VPS
+stops or when you ask for a new one. Keep it private: the link is the key.
 
 ## Deploy options
 
@@ -79,59 +122,56 @@ The user logs in with `ssh root@NODE_IP -p PORT`. No KVM, no VM boot time.
 bash auto.sh
 ```
 
-### 2. systemd by hand
+### 2. Start by hand (no systemd)
 
 ```bash
 python3 -m venv .venv
 .venv/bin/pip install -r requirements.txt
 cp .env.example .env      # then edit TOKEN, OWNER_ID
-sudo cp novavps.service /etc/systemd/system/   # optional helper
-sudo systemctl enable --now novavps
-```
-
-Run in the foreground with:
-
-```bash
 .venv/bin/python bot.py
 ```
 
 ### 3. Docker Compose
 
 ```bash
-cp .env.example .env       # edit TOKEN, OWNER_ID, PUBLIC_IP
+cp .env.example .env       # edit TOKEN, OWNER_ID
 docker compose up -d --build
 docker compose logs -f
 ```
 
-The bot needs `/var/run/docker.sock` to create the VPS containers on the
-host. Set `PUBLIC_IP` to the node IP so the SSH commands are correct.
+The bot needs `/var/run/docker.sock` for the Docker backend and
+`/dev/kvm` for the QEMU backend. `docker-compose.yml` already passes both.
 
-### 4. QEMU
+## Settings that matter
 
-Not used. A full virtual machine needs KVM for good speed, and a cold boot
-takes more than two minutes on a small VPS. Docker starts an SSH host in
-about two seconds, so Docker is the fast and light option here.
-
-## Required intents and permissions
-
-In the Discord developer portal, Bot tab:
-
-- MESSAGE CONTENT INTENT: on
-- SERVER MEMBERS INTENT: on
-- Public bot: off if the bot is private
-
-The bot only needs the `Send Messages` and `Embed Links` permissions.
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `TOKEN` | empty | Discord bot token |
+| `OWNER_ID` | empty | Your Discord user ID |
+| `BOT_NAME` | `GoatTheBot` | Name in embeds |
+| `PREFIX` | `<` | Command prefix |
+| `VPS_BACKEND` | `auto` | `auto`, `qemu` or `docker` |
+| `NET_SUBNET` | `10.66.0.0/24` | Pool for the random IPv4 |
+| `MAX_VPS_PER_USER` | `1` | VPS limit per user |
+| `VPS_TTL_DAYS` | `30` | Life of a new VPS |
+| `RENEW_DAYS` | `30` | Days added by a renewal |
+| `SSHX_WAIT_SECONDS` | `25` | Time to wait for the sshx link |
 
 ## Files
 
 ```
-auto.sh            installer: python3, pip, requirements, .env, systemd
-bot.py             entry point, error handler, expiry watcher
+auto.sh            installer: python3, QEMU/KVM, Docker, .env, start
+start.sh           background start with python3 bot.py
+stop.sh            stop the background bot
+bot.py             entry point, presence with live counts, expiry watcher
 config.py          reads .env / environment
 database.py        SQLite: VPS records, bot admins
-vps_manager.py     Docker commands: create, start, stop, delete
+node.py            processes, free ports, random IPv4, sshx script
+vps_manager.py     picks the backend, creates and controls VPS
+qemu_backend.py    QEMU + KVM virtual machines
+docker_backend.py  Docker containers
 utils.py           embeds, checks, formatting
-cogs/core.py       help, ping, stats, uptime, nodeinfo, invite
+cogs/core.py       help, ping, bio, stats, uptime, nodeinfo, invite
 cogs/vps.py        create, vpslist, manage, sshx, delete, renew, ...
 cogs/admin.py      admin add / remove / list
 Dockerfile         bot image
@@ -141,23 +181,27 @@ docker-compose.yml Docker deploy
 
 ## Troubleshooting
 
-**`Docker not found` in the log.** Install Docker and start it:
-`curl -fsSL https://get.docker.com | sh && systemctl enable --now docker`.
+**`<create` says KVM is not ready.** The host has no `/dev/kvm`. Set
+`VPS_BACKEND=docker` in `.env` and restart the bot, or choose a host that
+offers nested virtualisation.
 
-**Commands do nothing.** Turn on MESSAGE CONTENT INTENT, then restart the bot.
+**`/dev/kvm: permission denied`.** Run the bot as root, or add the user to
+group `kvm`: `usermod -aG kvm "$USER"`.
 
-**Disk limit is ignored.** `--storage-opt` needs overlay2 with project
-quotas. The bot retries without the quota if the node rejects it.
+**The VM does not answer.** The first boot installs cloud-init and can take
+up to two minutes on a slow disk. Check `data/qemu/vms/<name>.log`.
 
-**SSH port closed.** Open the port range in the firewall, for example
-`ufw allow 21000:29999/tcp`.
+**`sshx` gives no link.** The machine needs `curl` or `wget` and internet
+access. The bot installs sshx on the first call; a stopped VPS cannot open
+a session.
 
-**`<create` says the token is missing.** Run `bash auto.sh` again, or edit
-`.env` and restart the service.
+**Commands do nothing.** Turn on MESSAGE CONTENT INTENT, then restart the
+bot with `bash stop.sh && bash start.sh`.
 
 ## Notes
 
-- VPS data lives inside the container. `<delete` and `<reinstall` remove it.
+- VM disks live in `data/qemu/vms`. `<delete` and `<reinstall` remove them.
+- The first QEMU create downloads a ~350 MB cloud image once.
 - Keep `.env` private. It holds the bot token.
 - The bot uses standard Discord emojis, so embeds look the same on every
   server.

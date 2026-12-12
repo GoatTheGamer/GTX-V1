@@ -20,7 +20,7 @@ def _check_range(name, value, low, high, unit):
 
 
 class ManageView(discord.ui.View):
-    """Select a VPS, then use only start / stop / restart / SSH."""
+    """Select a VPS, then use only start / stop / restart / SSHX."""
 
     def __init__(self, ctx, target, rows):
         super().__init__(timeout=300)
@@ -53,8 +53,7 @@ class ManageView(discord.ui.View):
 
     async def build(self):
         row = self.rows[self.selected_id]
-        ip = await self.ctx.bot.vps.host_ip()
-        embed = utils.vps_card(row, ip=ip)
+        embed = utils.vps_card(row)
         embed.set_footer(text="{0} | {1}start \u2022 {1}stop \u2022 "
                               "{1}restart \u2022 {1}sshx".format(
                                   config.BOT_NAME, config.PREFIX))
@@ -121,20 +120,14 @@ class ManageView(discord.ui.View):
                        style=discord.ButtonStyle.secondary)
     async def ssh_btn(self, interaction, button):
         row = self.rows[self.selected_id]
-        ip = await self.ctx.bot.vps.host_ip()
-        embed = card_ssh(row, ip)
-        await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-def card_ssh(row, ip):
-    embed = utils.card("{0} SSH Access \u2022 {1}".format(EMOJI["key"],
-                                                          row["label"]),
-                       utils.ssh_block(row, ip))
-    embed.add_field(name="Host", value="`{0}`".format(ip), inline=True)
-    embed.add_field(name="Port", value="`{0}`".format(row["port"]), inline=True)
-    embed.add_field(name="User", value="`{0}`".format(row["ssh_user"]),
-                    inline=True)
-    return embed
+        await interaction.response.defer(ephemeral=True)
+        try:
+            link = await self.ctx.bot.vps.sshx(row)
+        except Exception as exc:
+            return await interaction.followup.send(embed=fail(str(exc)),
+                                                   ephemeral=True)
+        await interaction.followup.send(embed=utils.sshx_card(row, link),
+                                        ephemeral=True)
 
 
 class ConfirmDelete(discord.ui.View):
@@ -161,8 +154,8 @@ class ConfirmDelete(discord.ui.View):
                                                    ephemeral=True)
         self.stop()
         await interaction.edit_original_response(
-            embed=ok("VPS `{0}` is deleted. Port `{1}` is free again.".format(
-                self.row["label"], self.row["port"])), view=None)
+            embed=ok("VPS `{0}` is deleted. Its IPv4 `{1}` is free again.".format(
+                self.row["label"], self.row.get("ip") or "address")), view=None)
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
@@ -231,6 +224,16 @@ class VPS(commands.Cog):
             return None, fail("No VPS found for {0}.".format(target.mention))
         return rows, None
 
+    async def _send_sshx(self, ctx, row, ephemeral=False):
+        message = await ctx.send(embed=note(
+            "{0} Opening an sshx.io session for `{1}`...".format(
+                EMOJI["link"], row["label"])))
+        try:
+            link = await self.bot.vps.sshx(row)
+        except Exception as exc:
+            return await message.edit(embed=fail(str(exc)))
+        await message.edit(embed=utils.sshx_card(row, link))
+
     # -------------------------------------------------------------- public
     @commands.command(name="vpslist", aliases=["list", "myvps", "servers"])
     async def vpslist(self, ctx, member: Optional[discord.Member] = None):
@@ -239,19 +242,20 @@ class VPS(commands.Cog):
         if error:
             return await ctx.send(embed=error)
         target = member or ctx.author
-        ip = await self.bot.vps.host_ip()
         embed = utils.card("{0} VPS of {1}".format(EMOJI["list"],
                                                    target.display_name),
-                           "Node IP: `{0}`".format(ip))
+                           "Access is through `{0}sshx` only.".format(
+                               config.PREFIX))
         for row in rows[:20]:
             embed.add_field(
                 name="{0} {1}".format(utils.STATUS_EMOJI.get(row["status"],
                                                             "\u26aa"),
                                       row["label"]),
                 value=("`{0}` \u2022 `{1} MB` RAM \u2022 `{2}` vCore\n"
-                       "Port `{3}` \u2022 expires in `{4}d`").format(
+                       "IPv4 `{3}` \u2022 expires in `{4}d`").format(
                     row["status"].title(), row["ram"], row["cores"],
-                    row["port"], utils.days_left(row["expires_at"])),
+                    row.get("ip") or "not set",
+                    utils.days_left(row["expires_at"])),
                 inline=False)
         embed.set_footer(text="{0} | Use {1}manage to control a VPS".format(
             config.BOT_NAME, config.PREFIX))
@@ -259,7 +263,7 @@ class VPS(commands.Cog):
 
     @commands.command(name="manage", aliases=["panel", "control"])
     async def manage(self, ctx, member: Optional[discord.Member] = None):
-        """Open the control panel: start, stop, restart, SSH."""
+        """Open the control panel: start, stop, restart, SSHX."""
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
@@ -269,24 +273,23 @@ class VPS(commands.Cog):
 
     @commands.command(name="sshx", aliases=["ssh", "credentials"])
     async def sshx(self, ctx, member: Optional[discord.Member] = None):
-        """Show the SSH host, port, user and password."""
+        """Open an sshx.io terminal link for your VPS."""
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
-        ip = await self.bot.vps.host_ip()
-        if len(rows) == 1:
-            return await ctx.send(embed=card_ssh(rows[0], ip))
-        embed = utils.card("{0} SSH Access".format(EMOJI["key"]),
-                           "You have **{0}** VPS. Pick one:".format(len(rows)))
-        for row in rows[:20]:
-            embed.add_field(
-                name="{0} {1}".format(utils.STATUS_EMOJI.get(row["status"],
-                                                            "\u26aa"),
-                                      row["label"]),
-                value="`ssh {0}@{1} -p {2}`\nPass `{3}`".format(
-                    row["ssh_user"], ip, row["port"], row["password"]),
-                inline=False)
-        await ctx.send(embed=embed)
+        if len(rows) > 1:
+            embed = utils.card("{0} SSHX Access".format(EMOJI["link"]),
+                               "You have **{0}** VPS. Pick one:".format(
+                                   len(rows)))
+            for row in rows[:20]:
+                embed.add_field(
+                    name="{0} {1}".format(utils.STATUS_EMOJI.get(
+                        row["status"], "\u26aa"), row["label"]),
+                    value="`{0}sshx` on your own VPS, or use `{1}manage`".format(
+                        config.PREFIX, config.PREFIX),
+                    inline=False)
+            return await ctx.send(embed=embed)
+        await self._send_sshx(ctx, rows[0])
 
     # --------------------------------------------------------------- admin
     @commands.command(name="create", aliases=["deploy", "new"])
@@ -306,9 +309,12 @@ class VPS(commands.Cog):
         disk = disk or config.DEFAULT_DISK
 
         if not await self.bot.vps.available():
+            summary = await self.bot.vps.node_summary()
             return await ctx.send(embed=fail(
-                "Docker is not running on the node. Ask the owner to run "
-                "`auto.sh`."))
+                "The VPS backend is not ready.\n**Backend** {0}\n"
+                "**Reason** {1}".format(summary["title"],
+                                        summary["reason"] or
+                                        summary["detail"])))
 
         existing = self.bot.db.vps_of(member.id)
         if len(existing) >= config.MAX_VPS_PER_USER and ctx.author.id != config.OWNER_ID:
@@ -320,8 +326,9 @@ class VPS(commands.Cog):
             "".join(c for c in member.name.lower() if c.isalnum())[:12] or "vps",
             ctx.message.id % 10000)
         message = await ctx.send(embed=note(
-            "{0} Building a VPS for {1}...\nThis can take up to a minute on "
-            "the first run.".format(EMOJI["rocket"], member.mention)))
+            "{0} Building a VPS for {1}...\nA KVM machine boots in about a "
+            "minute on the first run.".format(EMOJI["rocket"],
+                                              member.mention)))
 
         try:
             row = await self.bot.vps.create(
@@ -330,23 +337,23 @@ class VPS(commands.Cog):
         except Exception as exc:
             return await message.edit(embed=fail(str(exc)))
 
-        ip = await self.bot.vps.host_ip()
         await message.edit(embed=ok(
-            "VPS `{0}` is online for {1}.".format(row["label"], member.mention),
-            "VPS Created"))
-        await ctx.send(embed=utils.vps_card(row, ip=ip))
+            "VPS `{0}` is online for {1}.\nIPv4 `{2}`".format(
+                row["label"], member.mention, row["ip"]), "VPS Created"))
+        await ctx.send(embed=utils.vps_card(row))
 
         try:
-            await member.send(embed=utils.vps_card(row, ip=ip))
+            await member.send(embed=utils.vps_card(row))
         except discord.Forbidden:
             pass
 
         await self.bot.log_embed(utils.card(
             "{0} VPS created".format(EMOJI["sparkle"]),
-            "**Owner** {0} `{1}`\n**Admin** {2}\n**Plan** `{3} MB` / `{4}` vCore"
-            " / `{5} GB`\n**Port** `{6}`".format(
+            "**Owner** {0} `{1}`\n**Admin** {2}\n**Plan** `{3} MB` / `{4}` "
+            "vCore / `{5} GB`\n**IPv4** `{6}`\n**Backend** `{7}`".format(
                 member.mention, member.id, ctx.author.mention, row["ram"],
-                row["cores"], row["disk"], row["port"]), utils.GREEN))
+                row["cores"], row["disk"], row["ip"], row["backend"]),
+            utils.GREEN))
         await self.bot.log_action("{0} created VPS {1} for {2}".format(
             ctx.author, row["label"], member))
 
@@ -367,6 +374,8 @@ class VPS(commands.Cog):
                                           "`{2} GB`".format(row["ram"],
                                                             row["cores"],
                                                             row["disk"]))
+        embed.add_field(name="IPv4", value="`{0}`".format(
+            row.get("ip") or "not set"), inline=True)
         view = ConfirmDelete(ctx, row)
         view.message = await ctx.send(embed=embed, view=view)
 
@@ -396,11 +405,11 @@ class VPS(commands.Cog):
             "{0} Renewal for your VPS".format(EMOJI["mail"]),
             "Your VPS `{0}` expires in **{1} days**.\n\n"
             "**Plan** `{2} MB` RAM \u2022 `{3}` vCore \u2022 `{4} GB` disk\n"
-            "**Host** `{5}:{6}`\n\n"
-            "Press the button to renew for **{7} days**.".format(
+            "**IPv4** `{5}`\n\n"
+            "Press the button to renew for **{6} days**.".format(
                 row["label"], utils.days_left(row["expires_at"]), row["ram"],
-                row["cores"], row["disk"], await self.bot.vps.host_ip(),
-                row["port"], config.RENEW_DAYS))
+                row["cores"], row["disk"], row.get("ip") or "not set",
+                config.RENEW_DAYS))
         view = RenewView(self.bot, row)
         try:
             await target.send(embed=embed, view=view)
@@ -414,20 +423,21 @@ class VPS(commands.Cog):
     @commands.command(name="reinstall", aliases=["rebuild"])
     @utils.admin_only()
     async def reinstall(self, ctx, member: Optional[discord.Member] = None):
-        """Rebuild a VPS with a clean state and a new password."""
+        """Rebuild a VPS with a clean state."""
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
         row = rows[0]
+        message = await ctx.send(embed=note(
+            "{0} Rebuilding `{1}`...".format(EMOJI["restart"], row["label"])))
         try:
             row = await self.bot.vps.reinstall(row)
         except Exception as exc:
-            return await ctx.send(embed=fail(str(exc)))
-        await ctx.send(embed=ok(
-            "VPS `{0}` is rebuilt. New port `{1}`.".format(row["label"],
-                                                           row["port"]),
-            "Reinstalled"))
-        await ctx.send(embed=card_ssh(row, await self.bot.vps.host_ip()))
+            return await message.edit(embed=fail(str(exc)))
+        await message.edit(embed=ok(
+            "VPS `{0}` is rebuilt on a clean disk.\nIPv4 `{1}`".format(
+                row["label"], row["ip"]), "Reinstalled"))
+        await ctx.send(embed=utils.vps_card(row))
 
     @commands.command(name="suspend", aliases=["lock"])
     @utils.admin_only()
@@ -450,17 +460,19 @@ class VPS(commands.Cog):
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
+        message = await ctx.send(embed=note(
+            "{0} Starting `{1}`...".format(EMOJI["play"], rows[0]["label"])))
         try:
             row = await self.bot.vps.resume(rows[0])
         except Exception as exc:
-            return await ctx.send(embed=fail(str(exc)))
-        await ctx.send(embed=ok("VPS `{0}` is running again.".format(
+            return await message.edit(embed=fail(str(exc)))
+        await message.edit(embed=ok("VPS `{0}` is running again.".format(
             row["label"]), "Resumed"))
 
     @commands.command(name="resetpw", aliases=["password", "newpw"])
     @utils.admin_only()
     async def resetpw(self, ctx, member: Optional[discord.Member] = None):
-        """Give a VPS a new random root password."""
+        """Give the root account of a VPS a new random password."""
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
@@ -470,9 +482,11 @@ class VPS(commands.Cog):
         password = "".join(secrets.choice(alphabet) for _ in range(16))
         row = self.bot.db.update(rows[0]["id"], password=password)
         await ctx.send(embed=ok(
-            "New password set:\n```\n{0}\n```\nThe new password works after "
-            "a restart of the container.".format(password), "Password reset"))
-        await ctx.send(embed=card_ssh(row, await self.bot.vps.host_ip()))
+            "New root password set for `{0}`:\n```\n{1}\n```\n"
+            "It is used on the machine console. Daily access stays on "
+            "`{2}sshx`.".format(row["label"], password, config.PREFIX),
+            "Password reset"))
+        await ctx.send(embed=utils.vps_card(row))
 
     @commands.command(name="extend")
     @utils.admin_only()
@@ -502,20 +516,21 @@ class VPS(commands.Cog):
         rows, error = await self._rows_for(ctx, member)
         if error:
             return await ctx.send(embed=error)
-        ip = await self.bot.vps.host_ip()
-        embed = utils.vps_card(rows[0], ip=ip)
-        embed.add_field(name="Container", value="`{0}`".format(
+        embed = utils.vps_card(rows[0])
+        embed.add_field(name="Machine ID", value="`{0}`".format(
             rows[0]["container"]), inline=False)
         embed.add_field(name="VPS ID", value="`{0}`".format(rows[0]["id"]),
                         inline=True)
-        embed.add_field(name="Port", value="`{0}`".format(rows[0]["port"]),
-                        inline=True)
+        embed.add_field(name="IPv4", value="`{0}`".format(
+            rows[0].get("ip") or "not set"), inline=True)
+        embed.add_field(name="Last link", value="`{0}`".format(
+            rows[0].get("sshx_url") or "none yet"), inline=False)
         await ctx.send(embed=embed)
 
     @commands.command(name="refresh", aliases=["sync"])
     @utils.admin_only()
     async def refresh(self, ctx):
-        """Read the real container state of every VPS."""
+        """Read the real machine state of every VPS."""
         rows = self.bot.db.all_vps()
         if not rows:
             return await ctx.send(embed=note("No VPS to sync."))
@@ -528,8 +543,8 @@ class VPS(commands.Cog):
                 pass
         counts = self.bot.db.counts()
         await message.edit(embed=ok(
-            "`{0}` running \u2022 `{1}` stopped \u2022 `{2}` suspended".format(
-                counts["running"], counts["stopped"], counts["suspended"]),
+            "`{0}` online \u2022 `{1}` stopped \u2022 `{2}` suspended".format(
+                counts["online"], counts["stopped"], counts["suspended"]),
             "Synced"))
 
 
