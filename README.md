@@ -1,276 +1,258 @@
-# GoatTheBot v1
+# GoathTheBot
 
-A premium Discord bot that builds and controls VPS machines. The bot is
-**GoatTheBot v1**, it runs with `python3 bot.py`, and the prefix is `<`.
+Premium KVM virtual machines controlled from Discord. Every machine is a real
+virtual machine booted from an official
+Debian / Ubuntu cloud image, so `free -h`, `df -h` and `neofetch` inside it
+report **that machine's** RAM, disk and CPU - never the host's.
 
-Every VPS is a real virtual machine with **QEMU + KVM** (or a Docker
-container when the host has no KVM). Each VPS gets its own **random IPv4
-address** in the form `78.23.0.<random>`, and users enter it **only through
-an sshx.io link**. There is no `ssh root@ip` and no port to open.
-
-## What is new in v1
-
-- Fixed `no such table: vps`: the database is built, checked and repaired
-  on every start. A broken file is kept as a backup and built again.
-- Fixed `<sshx`: sshx is installed automatically inside the VPS, started in
-  the background, and the bot waits for the real link.
-- `auto.sh` installs sshx on the host too.
-- Random IPv4 is now `78.23.0.<random last part>`.
-- Offline self test: `.venv/bin/python selftest.py`
-
-## Features
-
-- `<create @user` builds a VPS in about a minute
-- QEMU + KVM virtual machines, Docker containers as fallback
-- One random IPv4 address per VPS: `78.23.0.4` to `78.23.0.239`
-- Access only through `https://sshx.io/s/...` links
-- Control panel with buttons: start, stop, restart, SSHX
-- Expiry date, renewal direct message with a button, auto stop on expiry
-- Live status in the bot presence: running and stopped VM counts
-- `<bio` panel with running / stopped / suspended / expired and more
-- Node information: CPU, RAM, disk, load, KVM, Docker
-- Bot admins, action log channel, premium embeds with standard emojis
-- `auto.sh` installs everything and starts the bot with `python3 bot.py`
-- **No systemd.** Use `bash start.sh` and `bash stop.sh`
-
-## Quick start
-
-```bash
-unzip GoatTheBot-v1.zip && cd novavps
-bash auto.sh
+```
+Default machine    8 GB RAM · 4 vCPU · 150 GB disk
+Resize             >spec 8 6 200      (disk kept)
+Machines           unlimited per member (MAX_VPS_PER_USER=0)
+Operating systems  Debian 13 · Debian 12 · Ubuntu 22.04 · Ubuntu 24.04
+Terminals          unlimited sshx terminals (start / stop / restart)
+Access             sshx only - no web panel, no SSH
+Guards             exit detector (restart instead of shutdown)
+Branding           premium ASCII banner on every login, terminal and `clear`
 ```
 
-`auto.sh` does these steps:
+## Install - one command
 
-1. Installs `python3`, `pip`, `venv`, QEMU/KVM tools and Docker
-2. Installs the `sshx` client on the host
-3. Checks `/dev/kvm` and warns when KVM is missing
-4. Creates `.venv` and installs `requirements.txt`
-5. Runs the offline self test (`selftest.py`)
-6. Asks for the token, owner ID, backend, IPv4 network and default plan
-7. Writes `.env` (mode 600)
-8. Stops an old bot process and runs `.venv/bin/python bot.py` in the
-   background with a PID file
-
-After that, turn on the two privileged intents in the Discord developer
-portal (Bot tab): **MESSAGE CONTENT INTENT** and **SERVER MEMBERS INTENT**.
-Prefix commands do not work without the message content intent.
-
-Start and stop later:
-
-```bash
-bash start.sh     # background start, logs/bot.log
-bash stop.sh      # stop
-.venv/bin/python bot.py   # run in the foreground
+```sh
+unzip GoathTheBot.zip
+cd GoathTheBot
+sudo ./auto.sh
 ```
 
-## Test it
+`auto.sh` installs Python, Docker and the KVM module, builds the virtual
+environment, installs every requirement, builds the OS images, writes `.env`
+and starts the bot. It asks for the bot token and your user ID once, and reuses
+`.env` on later runs.
 
-The self test runs offline. It fakes `docker`, `ssh` and `qemu-img`, then
-checks the real bot code: database repair and migration, IPv4 allocation,
-VPS create / stop / start / restart / delete, sshx, the embeds and the
-`<create` and `<sshx` commands.
-
-```bash
-.venv/bin/python selftest.py
+```sh
+sudo ./auto.sh --token XXX --owner 123 --host 1.2.3.4   # no questions at all
+sudo ./auto.sh --skip-images                            # skip the image build
+sudo ./auto.sh --no-start                               # install only
 ```
 
-It ends with `SELFTEST_OK` when every check passes.
+## Install - guided
+
+```sh
+sudo ./scripts/install.sh
+```
+
+The installer asks for the settings (token, owner ID, public IP, spec, branding,
+nodes), installs Docker and Python, builds the virtualenv, registers the
+`goath` systemd service, starts the bot and shows its logs.
+
+Useful flags: `--keep-env` (reuse `.env`), `--no-service` (no systemd unit),
+`--skip-images`, `--help`.
+
+In a hurry? `scripts/reqs.sh` does the same dependency sweep and starts the
+bot, without the long guided questions:
+
+```sh
+sudo ./scripts/reqs.sh
+```
+
+Flags: `--skip-images`, `--no-start`, `--keep-env`.
+
+The installer also builds the official OS images (the slowest step, a few GB of
+download). Rebuild or add them later with:
+
+```sh
+sudo ./scripts/build-images.sh
+```
+
+It builds `miracle/official-debian13`, `-debian12`, `-ubuntu2204` and
+`-ubuntu2404` straight from cloud.debian.org / cloud-images.ubuntu.com.
+Without them the bot falls back to the older registry images, so nothing
+breaks if you skip this step.
+
+## Without the installer
+
+```sh
+sh scripts/setup-env.sh                     # asks for every .env value
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+nohup .venv/bin/python bot.py > goath.log 2>&1 &
+tail -f goath.log
+```
+
+Requirements: Docker with `/dev/kvm`, Python 3.10+.
+
+## Access
+
+There is exactly one way into a machine: an **sshx browser terminal** started
+inside the guest. There is no web panel and no SSH access. The guest sshd is
+bound to `127.0.0.1` on the host, so only the bot can use it - the internet
+cannot reach it.
+
+```
+>sshx start     open another terminal (the open ones keep running)
+>sshx stop      close every terminal
+>sshx restart   close them all and open one fresh
+```
+
+Every terminal link is sent by DM, never posted in a channel.
+
+## Help
+
+`>help` opens a menu: a dropdown with **Overview**, **Your machines**,
+**Terminals**, **Staff** and **Protection**. Pick a page and the embed changes;
+press **Close** to remove the menu. Nobody else can use a menu you opened.
 
 ## Commands
 
-| Command | Who | What it does |
-| --- | --- | --- |
-| `<help` | all | Command menu, or `<help <command>` |
-| `<vpslist` | all | List your VPS with IPv4 and status |
-| `<manage` | all | Panel: start, stop, restart, SSHX |
-| `<sshx` | all | Open an sshx.io terminal link |
-| `<bio` | all | Live panel: running, stopped, owners, version |
-| `<create @user [ram] [cores] [disk]` | admin | Build a VPS (MB / vCPU / GB) |
-| `<delete @user` | admin | Delete a VPS (with confirmation) |
-| `<renew dm @user` | admin | Send a renewal DM with a button |
-| `<extend @user [days]` | admin | Add days without the DM |
-| `<reinstall @user` | admin | Clean rebuild on a fresh disk |
-| `<suspend @user` / `<resume @user` | admin | Lock or unlock a VPS |
-| `<resetpw @user` | admin | New root console password |
-| `<info @user` | admin | Full VPS details |
-| `<refresh` | admin | Read the real machine state |
-| `<nodeinfo` | admin | All specs of this node |
-| `<admin add/remove/list` | admin | Manage bot admins |
-| `<stats`, `<ping`, `<uptime`, `<support` | all | Bot information |
-| `<invite` | owner | Bot invite link |
+Members:
 
-Aliases: `<list`, `<myvps`, `<servers`, `<panel`, `<control`, `<ssh`,
-`<deploy`, `<new`, `<destroy`, `<rebuild`, `<lock`, `<unlock`, `<password`,
-`<botinfo`, `<about`, `<fleet`.
+| Command | What it does |
+| --- | --- |
+| `vps` | every machine you own (there is no limit) |
+| `manage [@user\|name]` | Discord control panel (sshx start / stop / restart) |
+| `myvps` / `info [@user\|name]` | pick a machine / full details |
+| `spec [ram] [core] [disk]` | resize it - the disk is kept |
+| `sshx start [@user\|name]` | open a **new** browser terminal (unlimited) |
+| `sshx stop [@user\|name]` | close every terminal |
+| `sshx restart [@user\|name]` | close them and open one fresh |
+| `sessions [@user\|name]` | every terminal currently open |
+| `endsession <id>` / `endall` | close one / all of them |
+| `usage [@user\|name]` | live CPU, RAM, disk, load |
+| `start` / `stop` | boot a stopped machine / power it off |
+| `restart` / `repair` | reboot / bring back and reinstall sshx (animated) |
 
-## How a VPS works
+When you own several machines, commands without a name show a menu instead of
+guessing which one you meant.
 
-### QEMU + KVM (default when `/dev/kvm` exists)
+Staff:
 
-1. The bot allocates one random IPv4 in `78.23.0.4` to `78.23.0.239`
-2. It builds a qcow2 disk from a Debian cloud image
-3. Cloud-init sets the hostname, the root password and the bot SSH key
-4. QEMU boots the VM with `-enable-kvm -smp N -m RAM`
-5. The VM gets the address through QEMU user networking (`dhcpstart`)
-6. The bot installs sshx inside the VM and starts it detached
-7. You get `https://sshx.io/s/...` and a full root shell in the browser
+| Command | What it does |
+| --- | --- |
+| `staff help` | the full staff page |
+| `create @user [ram] [cpu] [disk]` | deploy (pick the OS **and the node**) |
+| `spec @user [ram] [cpu] [disk]` | resize someone's machine |
+| `reinstall @user` | wipe and rebuild with a new password |
+| `delete vps @user\|name\|all` | delete machines (asks to confirm) |
+| `stop [@user]` | power off, disk kept |
+| `vpslist` / `nodes` / `stats` / `images` | fleet, nodes, engine, images |
+| `logs [@user\|name]` / `logs all` | one machine's output / the main log + fleet |
+| `doctor` | self-check: Docker, KVM, images, nodes |
+| `renew @user <y\|n>` | auto-renew on/off |
+| `default hostname <name>` | hostname every new machine gets (`reset` to clear) |
+| `default` | show the current defaults |
+| `staff add/remove/list` | staff access (owner only) |
 
-### Docker (main way)
+`>default hostname vps-node` renames the machines that already exist too, so
+the default machine really changes - prompt, banner and all.
 
-Every VPS is one container of `DOCKER_IMAGE` (`hopingboyz/debian13vm` by
-default). The bot runs the same command as the image author:
+Panel buttons: **SSHX START · SSHX STOP · SSHX RESTART · STATS · REFRESH**.
+A machine that is not running disables the terminal buttons - the panel never
+offers a shell it cannot deliver.
 
-```bash
-docker run -d --name <vps> --restart unless-stopped \
-  --device /dev/kvm -p <a>:6080 -p <b>:2222 -p <c>:8006 \
-  -v <vps>_data:/vm -e RAM=<ram> -e CPU=<cores> -e DISK=<disk> \
-  -e ROOT_PASS=<password> -e VNC_PASS=<password> \
-  -e BRAND_NAME=Debian -e BRAND_VERSION=13 hopingboyz/debian13vm
-```
+## Branding
 
-The bot fills in the name, three free ports and a random password. The
-container also gets a random IPv4 from the `goatthebot-net` network, and
-the bot installs sshx inside it.
-
-`VPS_BACKEND=docker` is the default. Set `VPS_BACKEND=qemu` to use QEMU on
-the host instead, or `VPS_BACKEND=auto` to use Docker when Docker is ready
-and QEMU when it is not.
-
-## One bot per folder
-
-The bot takes a lock file (`data/bot.lock`). A second copy exits at once.
-Two copies would answer every command twice and could make two VPS for one
-`<create`. `bash stop.sh` also stops a copy that was started by hand.
-
-## Access: sshx only
-
-`<sshx` installs sshx inside the machine when it is missing, starts it in
-the background, and returns a private, encrypted link:
+Everything the bot shows comes from `.env`:
 
 ```
-https://sshx.io/s/AbC123XyZ#key
+BOT_NAME=GoathTheBot
+BRAND_COLOR=8B5CF6          # accent colour, hex, no #
+FOOTER_TEXT=premium machines · Docker + KVM
+PREFIX=>
 ```
 
-Open it in any browser to get the terminal. The link dies when you ask for
-a new one (`<sshx` starts a fresh session each time) or when the VPS stops.
-Keep it private: the link is the key.
+Change them, then `systemctl restart goath`. Every embed, button, help page
+and the login banner follow the same values.
 
-## Deploy options
+## Terminals and the banner
 
-### 1. Installer (recommended)
+`sshx` never kills the previous session. Each run starts its own process with
+its own log inside the guest and stores the link with the session id, so a
+machine can hold as many terminals as you open. `SSHX_MAX_SESSIONS=0` (default)
+means no limit; set a number to keep only the newest N. Each session runs in its
+own process group, so closing one never touches the others.
 
-```bash
-bash auto.sh
+`>logs all` shows the bot's own log (`data/goath.log`) plus a line per
+machine; `>doctor` lists anything that would stop a deployment from booting.
+
+sshx is installed inside the guest after every boot: the installer retries the
+package manager, then the official script, then downloads the release binary
+straight from GitHub. If a boot was too early for the network, a background
+retry installs it later, and opening a terminal installs it on the spot before
+starting the session.
+
+Every machine also gets the Goath banner (`/etc/profile.d`, the shell rc files
+and a `clear` wrapper), so logging in, opening a new terminal or typing `clear`
+paints the ASCII logo with the machine's hostname, OS, spec and uptime.
+
+## Guards
+
+**Exit detector** - Docker restarts an `unless-stopped` container after an
+in-guest shutdown, which bumps `RestartCount`. A jump in that counter, a crash
+or a container stopped from outside is treated as an exit: the machine is
+started again on the same disk, its owner is DM'd and the alert channel is
+told. Set `AUTO_RECOVER=false` to only report it.
+
+There is **no QEMU detection any more** - nothing scans the guest for
+hypervisors, so a deployment can never suspend itself.
+
+## Nodes
+
+A node is a Docker endpoint. `main` is the local socket; add more for extra
+hosts and pick one in the create wizard:
+
+```
+NODES=main,edge
+NODE_EDGE_DOCKER_HOST=ssh://root@10.0.0.5
+NODE_EDGE_CONNECT_HOST=10.0.0.5
+NODE_EDGE_LABEL=Edge 1
 ```
 
-### 2. Start by hand (no systemd)
+## Images
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install -r requirements.txt
-cp .env.example .env      # then edit TOKEN, OWNER_ID
-.venv/bin/python selftest.py
-.venv/bin/python bot.py
-```
+Each OS has an ordered list of candidate tags: the official built image first,
+then the older registry tags. If a tag has moved, the bot pulls and boots the
+next candidate and records which one worked. Override the first candidate with
+`IMAGE_DEBIAN13=...`, `IMAGE_DEBIAN12=...`, `IMAGE_UBUNTU2204=...`,
+`IMAGE_UBUNTU2404=...`.
 
-### 3. Docker Compose
-
-```bash
-cp .env.example .env       # edit TOKEN, OWNER_ID
-docker compose up -d --build
-docker compose logs -f
-```
-
-The bot needs `/var/run/docker.sock` for the Docker backend and
-`/dev/kvm` for the QEMU backend. `docker-compose.yml` already passes both.
-
-## Settings that matter
-
-| Setting | Default | Meaning |
-| --- | --- | --- |
-| `TOKEN` | empty | Discord bot token |
-| `OWNER_ID` | empty | Your Discord user ID |
-| `BOT_NAME` | `GoatTheBot` | Name in embeds |
-| `PREFIX` | `<` | Command prefix |
-| `VPS_BACKEND` | `docker` | `docker`, `qemu` or `auto` |
-| `NET_SUBNET` | `78.23.0.0/24` | Pool for the random IPv4 |
-| `IP_RANGE_LOW` / `IP_RANGE_HIGH` | `4` / `239` | Last part range |
-| `MAX_VPS_PER_USER` | `1` | VPS limit per user |
-| `VPS_TTL_DAYS` | `30` | Life of a new VPS |
-| `RENEW_DAYS` | `30` | Days added by a renewal |
-| `SSHX_WAIT_SECONDS` | `60` | Time to wait for the sshx link |
-| `DOCKER_IMAGE` | `hopingboyz/debian13vm` | Image of every VPS |
-| `DOCKER_VNC_PORT` | `6080` | Console port inside the container |
-| `DOCKER_SSH_PORT` | `2222` | Port 2222 inside the container |
-| `DOCKER_WEB_PORT` | `8006` | Web panel port inside the container |
+The guest sshd ports (`2222` and `22`) are published on `127.0.0.1` only, and
+the bot keeps whichever port sshd really answers on. They are never open to
+the internet.
 
 ## Files
 
 ```
-auto.sh            installer: python3, QEMU/KVM, Docker, sshx, .env, start
-start.sh           background start with python3 bot.py
-stop.sh            stop the background bot
-bot.py             entry point, presence with live counts, expiry watcher
-config.py          reads .env / environment, version and defaults
-database.py        SQLite: schema check, repair, VPS records, bot admins
-node.py            processes, free ports, random IPv4, sshx scripts
-vps_manager.py     picks the backend, creates and controls VPS
-qemu_backend.py    QEMU + KVM virtual machines
-docker_backend.py  Docker containers
-utils.py           embeds, checks, formatting
-cogs/core.py       help, ping, bio, stats, uptime, nodeinfo, invite
-cogs/vps.py        create, vpslist, manage, sshx, delete, renew, ...
-cogs/admin.py      admin add / remove / list
-selftest.py        offline test of the whole bot
-Dockerfile         bot image
-docker-compose.yml Docker deploy
-.env.example       all settings with defaults
+bot.py                  the bot, its error handling and startup checks
+core/config.py          every setting, read from .env (nodes, spec, branding)
+core/distros.py         the four OSes and their candidate images
+core/emoji.py           the only emoji the bot is allowed to use
+core/docker_manager.py  containers, nodes, ports, guest SSH, sessions, banner
+core/provisioning.py    boot wait, image fallback, hostname, sshx install
+core/store.py           JSON records (disk 600) for machines, sessions, staff
+core/ui.py              embeds, the control panel, the deployment animation
+cogs/vps.py             create wizard, deploy, terminals, stats, power
+cogs/tasks.py           exit detector, sshx retry, renewals
+cogs/admin.py           staff help, nodes, delete, renew, fleet, defaults
+cogs/general.py         help, ping, uptime
+docker/Dockerfile       official image build (cloud image + QEMU + cloud-init)
+docker/entrypoint.sh    first-boot disk, cloud-init seed, QEMU launch
+auto.sh                 one command: install everything, then start the bot
+scripts/install.sh      interactive installer + systemd service
+scripts/reqs.sh         requirements only, then start the bot
+scripts/build-images.sh builds the official OS images
+scripts/setup-env.sh    asks for every .env value and writes it
+scripts/fix.sh          diagnostics (also --pause / --unpause / --stats)
+scripts/update.sh       dependency refresh + restart
+scripts/token-fix.sh    token rotation
 ```
 
 ## Troubleshooting
 
-**`no such table: vps`.** Not possible in v1: the `vps` table is checked on
-every command, not only at startup. If the file was deleted, emptied or
-damaged, the table is built again and the same command is retried once. A
-file that cannot be used is copied aside as `goatthebot.db.broken-<time>`.
-The database path is printed at startup.
-
-If `bot.log` still shows this error, look at these lines: they show the
-exact path the bot uses. Start the bot from its own folder with
-`bash stop.sh && bash start.sh`, so only one copy uses one database.
-
-**`<create` says the backend is not ready.** Docker must be installed and
-running. Check with `docker info`. For the QEMU backend the host also needs
-`/dev/kvm`.
-
-**One command answers twice, or `<create` makes two VPS.** Two bot copies
-ran at the same time. Run `bash stop.sh`, then `bash start.sh`. The bot now
-refuses to start twice from the same folder.
-
-**`/dev/kvm: permission denied`.** Run the bot as root, or add the user to
-group `kvm`: `usermod -aG kvm "$USER"`.
-
-**Docker cannot create the network `goatthebot-net`.** The subnet is
-already used on the host. Change `NET_SUBNET`, then run
-`docker network rm goatthebot-net`.
-
-**The VM does not answer.** The first boot installs cloud-init and can take
-up to three minutes on a slow disk. Check `data/qemu/vms/<name>.log`.
-
-**`sshx` gives no link.** The machine needs internet access and `curl` or
-`wget`. The bot installs sshx itself on the first `<sshx`, then prints the
-end of the sshx log when it cannot find a link. A stopped VPS cannot open a
-session: start it first.
-
-**Commands do nothing.** Turn on MESSAGE CONTENT INTENT, then restart the
-bot with `bash stop.sh && bash start.sh`.
-
-## Notes
-
-- VM disks live in `data/qemu/vms`. `<delete` and `<reinstall` remove them.
-- The first QEMU create downloads a ~350 MB cloud image once.
-- The first Docker create pulls `debian:12-slim` once (~75 MB).
-- Keep `.env` private. It holds the bot token.
-- The bot uses standard Discord emojis, so embeds look the same on every
-  server.
+| Symptom | Fix |
+| --- | --- |
+| `/dev/kvm is missing` | enable virtualisation (or nested KVM) on the host |
+| `No image for this OS would boot` | run `./scripts/build-images.sh`, try another OS, or set `IMAGE_<OS>` |
+| `Deployment failed` | `./scripts/fix.sh --logs <container>` |
+| SSHX buttons disabled | the machine is not running - run `start` first |
+| `sshx did not publish a link` | guest cannot reach sshx.io / github.com - `repair` shows the installer log |
+| `The machine is up but SSH has not answered` | wait a minute, then `repair` - the guest is still booting |
